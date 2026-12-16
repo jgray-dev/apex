@@ -154,7 +154,11 @@ class ModelState:
   prev_desire: np.ndarray  # for tracking the rising edge of the pulse
 
   def __init__(self, cam_w: int, cam_h: int, chestnut: bool):
-    jits = load_oob(modeld_pkl_path(chestnut), chestnut)
+    pkl_path = modeld_pkl_path(chestnut)
+    if not chestnut:  # apex: honor selected on-device small model from /data/apex/models/
+      from openpilot.apex.models_ui import resolve_small_model_path
+      pkl_path = resolve_small_model_path(pkl_path)
+    jits = load_oob(pkl_path, chestnut)
     self.model_device = jits['input_specs']['new_img'][2]
     self.input_shapes = {name: (shape, np.dtype(dtype)) for name, (shape, dtype, _) in jits['input_specs'].items()}
     self.state_pairs = {name: f'next_{name}' for name in self.input_shapes if f'next_{name}' in jits['metadata']['output_shapes']}

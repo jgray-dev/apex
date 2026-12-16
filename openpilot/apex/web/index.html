@@ -250,13 +250,13 @@ pre{font-family:var(--mono);font-size:12px;white-space:pre-wrap;word-break:break
         </div>
       </div>
 
-      <h2>Driving Model</h2>
+      <h2>On-Device Small Model</h2>
       <div class="card" style="display:flex;gap:12px;align-items:center;flex-wrap:wrap">
         <div style="flex:1;min-width:200px">
           <div class="lbl">Active</div>
           <div class="num" id="mLabel" style="margin-top:4px">Scarab (OP 1.0 built-in)</div>
         </div>
-        <select id="mSel" aria-label="Jetlink big model"><option value="">Auto (Latest Default)</option></select>
+        <select id="mSel" aria-label="On-device small model"><option value="Scarab (OP 1.0 built-in)">Scarab (OP 1.0 built-in)</option></select>
         <button class="btn sm" id="bModelSave">Apply</button>
       </div>
 
@@ -423,19 +423,18 @@ async function loadOverview(){
   }catch{}
   try{
     const m = await api("/api/models");
-    $("#mLabel").textContent = m.label || "Scarab (OP 1.0 built-in)";
-    const cur = (m.selected && m.selected.name) || "";
-    const opts = ['<option value="">Auto (Latest Default)</option>'].concat(
-      (m.models || []).map(x => `<option value="${x.name}" ${x.name===cur?"selected":""}>${x.name}</option>`)
-    );
-    $("#mSel").innerHTML = opts.join("");
+    const cur = m.selected || "Scarab (OP 1.0 built-in)";
+    $("#mLabel").textContent = cur;
+    $("#mSel").innerHTML = (m.models || [{name: cur}]).map(
+      x => `<option value="${x.name}" ${x.name===cur?"selected":""}>${x.name}</option>`
+    ).join("");
   }catch{}
 }
 $("#bModelSave").onclick = async () => {
   try{
     const r = await api("/api/models", {method:"POST", headers:{"Content-Type":"application/json"}, body:JSON.stringify({name:$("#mSel").value})});
-    $("#mLabel").textContent = r.label || "Updated";
-    toast("Model updated: " + (r.selected ? r.selected.name : "Auto"));
+    $("#mLabel").textContent = r.selected || "Scarab (OP 1.0 built-in)";
+    toast("Small model updated: " + (r.selected || "Scarab (OP 1.0 built-in)"));
   }catch(e){ toast("Model update failed: " + e.message); }
 };
 

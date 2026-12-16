@@ -1,4 +1,4 @@
-from openpilot.apex.jetlink import models_ui as apex_models
+from openpilot.apex import models_ui as apex_models
 from openpilot.common.params import Params
 from openpilot.selfdrive.ui.widgets.ssh_key import ssh_key_item
 from openpilot.selfdrive.ui.ui_state import ui_state
@@ -92,15 +92,15 @@ class DeveloperLayout(Widget):
     )
     self._on_enable_ui_debug(self._params.get_bool("ShowDebugInfo"))
 
-    # apex: Active driving model viewer + Jetlink big-model picker
+    # apex: Active on-device small driving model viewer + picker
     self._model_status_item = text_item(
       lambda: tr("Driving Model"),
-      lambda: apex_models.active_model_label(),
+      lambda: apex_models.selected_small_model(),
     )
     self._model_picker_btn = button_item(
-      lambda: tr("Jetlink Big Model"),
+      lambda: tr("On-Device Small Model"),
       lambda: tr("SELECT"),
-      description=lambda: tr("Choose which big driving model Jetlink runs on your phone (small model is built-in Scarab)."),
+      description=lambda: tr("Select on-device small driving model (Scarab built-in, or OP 1.0 .pkl models in /data/apex/models/)."),
       callback=self._on_pick_model,
       enabled=ui_state.is_offroad,
     )
@@ -222,18 +222,14 @@ class DeveloperLayout(Widget):
       self._update_toggles()
 
   def _on_pick_model(self):
-    models = apex_models.list_big_models(refresh=False)
-    if not models:
-      models = apex_models.list_big_models(refresh=True)
-    options = [apex_models.AUTO_OPTION] + [m["name"] for m in models]
-    sel = apex_models.selected_big_model()
-    current = (sel.get("name") if sel else None) or apex_models.AUTO_OPTION
+    options = [m["name"] for m in apex_models.list_small_models()]
+    current = apex_models.selected_small_model()
     if current not in options:
-      current = apex_models.AUTO_OPTION
+      current = options[0]
 
     def _on_selected(result: DialogResult):
       if result == DialogResult.CONFIRM and dlg.selection:
-        apex_models.select_big_model(dlg.selection)
+        apex_models.select_small_model(dlg.selection)
 
-    dlg = MultiOptionDialog(tr("Select Jetlink Big Model"), options, current, callback=_on_selected)
+    dlg = MultiOptionDialog(tr("Select On-Device Small Model"), options, current, callback=_on_selected)
     gui_app.push_widget(dlg)
