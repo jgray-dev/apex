@@ -104,10 +104,11 @@ class MadsController:
           self.lat_user_off = False
 
     if main_on:
-      if not self.op_long and not self._prev_main and self.main_enables_lat and not no_entry:
-        # Stock-SCC: rising edge of real SCC11.MainMode_ACC arms lateral
-        self.lat_armed = True
+      if not self.op_long and not self._prev_main:
         self.lat_user_off = False
+      if not self.op_long and self.main_enables_lat and not self.lat_user_off and not no_entry:
+        # Stock-SCC: arm lateral whenever MainMode_ACC is ON (even if it was already ON during Park/NO_ENTRY)
+        self.lat_armed = True
         self._panda_lat = True
       elif selfdrive_enabled and not self._prev_sd_enabled and not self.lat_user_off and not no_entry:
         # Engaging ACC (SET/RES) also arms lateral unless user explicitly toggled it off
@@ -128,6 +129,7 @@ class MadsController:
     # Hard & soft faults immediately disengage AND disarm lateral (never auto-resume when fault clears)
     if hard_blocked or soft_blocked or CS.steerFaultPermanent or CS.steerFaultTemporary or not CS.canValid:
       self.lat_armed = False
+      self.lat_user_off = True
       if hard_blocked or not CS.canValid:
         self._panda_lat = False
       self.enabled = False
