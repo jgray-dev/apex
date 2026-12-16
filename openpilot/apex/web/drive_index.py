@@ -481,53 +481,54 @@ def extract_timeline(seg_dir: str, bucket_s: float = BUCKET_S) -> dict | None:
 
   try:
     with open(qlog, "rb") as fh:
-      reader = zstandard.ZstdDecompressor().stream_reader(fh)
-      for evt in capnp_log.Event.read_multiple(reader):
-        try:
-          which = evt.which()
-        except Exception:
-          continue
-        mono = evt.logMonoTime * 1e-9
-        if t0 is None:
-          t0 = mono
-        t = mono - t0
+      # pycapnp read_multiple() requires fileno(); decompress qlog.zst (typically <2 MB) and use read_multiple_bytes()
+      raw_bytes = zstandard.ZstdDecompressor().stream_reader(fh).read(64 * 1024 * 1024)
+    for evt in capnp_log.Event.read_multiple_bytes(raw_bytes):
+      try:
+        which = evt.which()
+      except Exception:
+        continue
+      mono = evt.logMonoTime * 1e-9
+      if t0 is None:
+        t0 = mono
+      t = mono - t0
 
-        if which == "carControl":
-          cc = evt.carControl
-          lat, lon_ = bool(cc.latActive), bool(cc.longActive)
-        elif which == "carState":
-          cs = evt.carState
-          v_ego = float(cs.vEgo)
-          steer = abs(float(cs.steeringAngleDeg))
-          if last_t is not None and t > last_t:
-            distance_m += v_ego * (t - last_t)
-          last_t = t
-        elif which == "carOutput":
-          a_cmd = float(evt.carOutput.actuatorsOutput.accel)
-        elif which == "radarState":
-          lo = evt.radarState.leadOne
-          lead_d = float(lo.dRel) if lo.status else -1.0
-        elif which == "bookmarkButton":
-          marks.append(round(t, 2))
-          continue
-        else:
-          continue
+      if which == "carControl":
+        cc = evt.carControl
+        lat, lon_ = bool(cc.latActive), bool(cc.longActive)
+      elif which == "carState":
+        cs = evt.carState
+        v_ego = float(cs.vEgo)
+        steer = abs(float(cs.steeringAngleDeg))
+        if last_t is not None and t > last_t:
+          distance_m += v_ego * (t - last_t)
+        last_t = t
+      elif which == "carOutput":
+        a_cmd = float(evt.carOutput.actuatorsOutput.accel)
+      elif which == "radarState":
+        lo = evt.radarState.leadOne
+        lead_d = float(lo.dRel) if getattr(lo, "present", False) else -1.0
+      elif which == "bookmarkButton":
+        marks.append(round(t, 2))
+        continue
+      else:
+        continue
 
-        b = int(t // bucket_s)
-        if cur is None or cur.t != b:
-          flush()
-          cur = _Bucket(b)
-        cur.n += 1
-        cur.v_sum += v_ego
-        cur.v_max = max(cur.v_max, v_ego)
-        cur.a_sum += a_cmd
-        cur.a_min = min(cur.a_min, a_cmd)
-        cur.steer_max = max(cur.steer_max, steer)
-        if lead_d >= 0:
-          cur.lead_min = lead_d if cur.lead_min < 0 else min(cur.lead_min, lead_d)
-        cur.auth[authority_of(lat, lon_)] += 1
-        cur.n_auth += 1
-      flush()
+      b = int(t // bucket_s)
+      if cur is None or cur.t != b:
+        flush()
+        cur = _Bucket(b)
+      cur.n += 1
+      cur.v_sum += v_ego
+      cur.v_max = max(cur.v_max, v_ego)
+      cur.a_sum += a_cmd
+      cur.a_min = min(cur.a_min, a_cmd)
+      cur.steer_max = max(cur.steer_max, steer)
+      if lead_d >= 0:
+        cur.lead_min = lead_d if cur.lead_min < 0 else min(cur.lead_min, lead_d)
+      cur.auth[authority_of(lat, lon_)] += 1
+      cur.n_auth += 1
+    flush()
   except Exception:
     # A truncated tail is the NORMAL case for the last segment of a drive that
     # ended with the ignition. Keep what was parsed rather than losing the
@@ -597,6 +598,7 @@ def route_timeline(route: str, root: str | None = None, limit: int | None = None
   distance = 0.0
   parsed = 0
 
+  base_seg = segs[0] if segs else 0
   for s in segs:
     path = _safe_segment_dir(root, f"{route}--{s}")
     if path is None:
@@ -610,7 +612,7 @@ def route_timeline(route: str, root: str | None = None, limit: int | None = None
     tl = segment_timeline(path)
     if tl is None:
       continue
-    off = s * 60
+    off = (s - base_seg) * 60
     for r in tl["rows"]:
       rows.append([r[0] + off] + r[1:])
     marks.extend(round(m + off, 2) for m in tl.get("marks", []))

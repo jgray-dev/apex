@@ -107,6 +107,7 @@ def install() -> None:
     def _abandon(self, why, detail):
       big, self._shadow = self._shadow, None
       self._lags += 1
+      self._handed_over()  # forgive dropped frames during abandoned shadow warmup
       with self._lock:
         self._retired = (big, why)
       self._back_off()

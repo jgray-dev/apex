@@ -21,7 +21,7 @@ from openpilot.apex.jetlink import adapter as jetlink_adapter
 from openpilot.apex.mads import MadsController
 from openpilot.selfdrive.car.car_events import CarEvents
 from openpilot.selfdrive.locationd.helpers import PoseCalibrator, Pose
-from openpilot.selfdrive.selfdrived.events import Events, ET
+from openpilot.selfdrive.selfdrived.events import Events, ET, EVENTS
 from openpilot.selfdrive.selfdrived.helpers import ExcessiveActuationCheck
 from openpilot.selfdrive.selfdrived.state import StateMachine
 from openpilot.selfdrive.selfdrived.alertmanager import AlertManager, set_offroad_alert
@@ -176,10 +176,13 @@ class SelfdriveD:
     chestnut_present = self.sm['deviceState'].chestnutPresent
     model_unavailable = big_active is True and self.sm.seen['modelV2'] and not self.sm.alive['modelV2']
     big_failed = big_active is False or model_unavailable or (self.big_model_active and not chestnut_present)
-    # apex: Jetlink handles its own seamless mid-drive swaps without alerting or screaming
+    # apex: Jetlink swap tracker (silently forgives 1-frame handover drop without alerts/chimes)
     if self.jetlink_swaps is not None:
       try:
-        self.jetlink_swaps.update()
+        model_fresh = self.sm.seen['modelV2'] and self.sm.alive['modelV2'] and self.sm.valid['modelV2']
+        model_big = bool(getattr(self.sm['modelV2'], 'big', False)) if model_fresh else False
+        in_ctrl = bool(self.enabled or self.mads.enabled)
+        self.jetlink_swaps.update(model_fresh, model_big, in_ctrl)
       except Exception:
         pass
     if big_failed and not self.big_model_failed:
@@ -402,7 +405,8 @@ class SelfdriveD:
     has_disable_events = self.events.contains(ET.NO_ENTRY) and (self.events.contains(ET.SOFT_DISABLE) or self.events.contains(ET.IMMEDIATE_DISABLE))
     no_system_errors = (not has_disable_events) or (len(self.events) == num_events)
     warmup_sec = 5.
-    big_model_settling = self.big_model_loading or time.monotonic() < self.big_model_ready_t + warmup_sec
+    jetlink_settling = bool(self.jetlink_swaps is not None and self.jetlink_swaps.settling)
+    big_model_settling = self.big_model_loading or time.monotonic() < self.big_model_ready_t + warmup_sec or jetlink_settling
     if not self.sm.all_checks() and no_system_errors and not big_model_settling:  # the load holds modelV2 and friends back on purpose
       if not self.sm.all_alive():
         self.events.add(EventName.commIssue)
@@ -541,8 +545,12 @@ class SelfdriveD:
       clear_event_types.add(ET.NO_ENTRY)
 
     pers = LONGITUDINAL_PERSONALITY_MAP[self.personality]
-    alerts = self.events.create_alerts(self.state_machine.current_alert_types, [self.CP, CS, self.sm, self.is_metric,
-                                                                                self.state_machine.soft_disable_timer, pers])
+    alert_types = set(self.state_machine.current_alert_types)
+    if self.mads.enabled and not self.enabled:  # apex: show steering/system alerts during lateral-only MADS
+      alert_types.update({ET.WARNING, ET.SOFT_DISABLE, ET.IMMEDIATE_DISABLE})
+      clear_event_types.discard(ET.WARNING)
+    alerts = self.events.create_alerts(list(alert_types), [self.CP, CS, self.sm, self.is_metric,
+                                                           self.state_machine.soft_disable_timer, pers])
     self.AM.add_many(self.sm.frame, alerts)
     self.AM.process_alerts(self.sm.frame, clear_event_types)
 
@@ -580,16 +588,22 @@ class SelfdriveD:
     self.update_events(CS)
     if not self.CP.passive and self.initialized:
       self.enabled, self.active = self.state_machine.update(self.events)
-    # apex: update independent MADS lateral state (stays active across brake/cancel while Main is on)
-    hard_blocked = (
-      self.events.contains(ET.IMMEDIATE_DISABLE)
-      and not self.events.has(EventName.pedalPressed)
-      and not self.events.has(EventName.buttonCancel)
-      and not self.events.has(EventName.pcmDisable)
-      and not self.events.has(EventName.speedTooLow)
-      and not self.events.has(EventName.cruiseDisabled)
+    # apex: update independent MADS lateral state (disengages & disarms on ANY system fault)
+    _MADS_IMMEDIATE_EXEMPT = {EventName.speedTooLow, EventName.cruiseDisabled}
+    _MADS_SOFT_EXEMPT = {EventName.speedTooLow}
+    mads_hard_blocked = any(
+      ET.IMMEDIATE_DISABLE in EVENTS.get(e, {}) and e not in _MADS_IMMEDIATE_EXEMPT
+      for e in self.events.names
     )
-    self.mads.update(CS, self.enabled, self.active, self.initialized, hard_blocked=hard_blocked)
+    mads_soft_blocked = any(
+      ET.SOFT_DISABLE in EVENTS.get(e, {}) and e not in _MADS_SOFT_EXEMPT
+      for e in self.events.names
+    )
+    mads_no_entry = self.events.contains(ET.NO_ENTRY)
+    self.mads.update(
+      CS, self.enabled, self.active, self.initialized,
+      hard_blocked=mads_hard_blocked, soft_blocked=mads_soft_blocked, no_entry=mads_no_entry,
+    )
     self.update_alerts(CS)
 
     self.publish_selfdriveState(CS)
@@ -607,6 +621,7 @@ class SelfdriveD:
       personality = self.params.get("LongitudinalPersonality", return_default=True)
       if personality != self._personality_param:
         self.personality = self._personality_param = personality
+      self.mads.refresh_config()
       time.sleep(0.1)
 
   def run(self):

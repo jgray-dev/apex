@@ -30,87 +30,96 @@ GearShifter = car.CarState.GearShifter
 
 @dataclass(frozen=True)
 class MadsSnapshot:
+  feature_enabled: bool = True   # False when user disabled MADS in config.json -> fall back to stock
   enabled: bool = False          # MADS lateral armed (user wants lateral)
   active: bool = False           # MADS lateral actively commanding steering
-  paused: bool = False           # Silently paused (wrong gear, blinker settle, low speed, etc.)
-  lat_active: bool = False       # Final lateral actuator active
-  long_active: bool = False      # Final longitudinal actuator active
-  main_on: bool = False          # Cruise Main available
-  blinker_paused: bool = False   # Paused by blinker / ModelSettle
+  paused: bool = False           # Silently paused (wrong gear, door, brake hold, park brake)
+  lat_active: bool = False       # Lateral desired active from selfdrived
+  long_active: bool = False      # Longitudinal enabled from selfdrived
+  main_on: bool = False          # Cruise Main available / healthy
+  blinker_paused: bool = False   # Reserved
   ts: float = 0.0
 
 
 class MadsController:
-  """Runs at 100 Hz in selfdrived to manage independent lateral engagement."""
+  """Runs at 100 Hz in selfdrived (sole writer of /dev/shm/apex_mads)."""
 
   def __init__(self, CP: car.CarParams):
     self.CP = CP
+    self.op_long = bool(getattr(CP, "openpilotLongitudinalControl", False))
     self.cfg = load_config()
-    self._last_cfg_t = time.monotonic()
 
     self.feature_enabled = bool(self.cfg.get("mads_enabled", True))
     self.main_enables_lat = bool(self.cfg.get("mads_main_enables_lat", True))
 
     self.lat_armed = False         # User wants lateral steering
-    self.lat_user_off = False      # User explicitly toggled LKAS button OFF while Main is on
+    self.lat_user_off = False      # User explicitly toggled LKAS/Main OFF
     self.enabled = False           # MADS lateral enabled (armed & allowed)
     self.active = False            # MADS lateral active (not silently paused)
     self.paused = False
     self._prev_main = False
+    self._prev_sd_enabled = False
     self._last_write_t = 0.0
-    self._last_written: tuple[bool, bool, bool, bool] | None = None
+    self._last_written: tuple[bool, bool, bool, bool, bool] | None = None
 
   def refresh_config(self) -> None:
-    now = time.monotonic()
-    if now - self._last_cfg_t < 2.0:
-      return
-    self._last_cfg_t = now
+    """Call only from off-loop config/params thread, never on the 100 Hz hot path."""
     self.cfg = load_config()
     self.feature_enabled = bool(self.cfg.get("mads_enabled", True))
     self.main_enables_lat = bool(self.cfg.get("mads_main_enables_lat", True))
 
   def update(self, CS: car.CarState, selfdrive_enabled: bool, selfdrive_active: bool,
-             initialized: bool, hard_blocked: bool = False) -> tuple[bool, bool, bool]:
+             initialized: bool, hard_blocked: bool = False,
+             soft_blocked: bool = False, no_entry: bool = False) -> tuple[bool, bool, bool]:
     """Update MADS state. Returns (mads_enabled, mads_active, mads_paused)."""
-    self.refresh_config()
-
     if not self.feature_enabled or self.CP.passive or not initialized:
       self.lat_armed = False
       self.lat_user_off = False
       self.enabled = False
       self.active = False
       self.paused = False
+      self._prev_sd_enabled = bool(selfdrive_enabled)
       self._publish(CS.cruiseState.available, selfdrive_enabled)
       return False, False, False
 
     main_on = bool(CS.cruiseState.available)
+    prev_armed = self.lat_armed
 
-    # LKAS / LFA button toggles lateral independently
+    # Explicit button toggles: LKAS always toggles lateral; on OP-long, mainCruise also toggles lateral
+    # because TCS13.ACCEnable==0 is a health bit rather than a latched Cruise Main switch.
     for be in CS.buttonEvents:
-      if be.type == ButtonType.lkas and be.pressed and main_on:
+      if not be.pressed or not main_on:
+        continue
+      if be.type == ButtonType.lkas or (self.op_long and be.type == ButtonType.mainCruise):
         if self.lat_armed:
           self.lat_armed = False
           self.lat_user_off = True
-        else:
+        elif not no_entry:
           self.lat_armed = True
           self.lat_user_off = False
 
-    # Rising edge of Main arms lateral (if configured); Main OFF disarms lateral
     if main_on:
-      if not self._prev_main and self.main_enables_lat:
+      if not self.op_long and not self._prev_main and self.main_enables_lat and not no_entry:
+        # Stock-SCC: rising edge of real SCC11.MainMode_ACC arms lateral
         self.lat_armed = True
         self.lat_user_off = False
-      elif selfdrive_enabled and not self.lat_user_off:
-        # Engaging ACC also enables lateral unless user explicitly toggled LKAS off
+      elif selfdrive_enabled and not self._prev_sd_enabled and not self.lat_user_off and not no_entry:
+        # Engaging ACC (SET/RES) also arms lateral unless user explicitly toggled it off
         self.lat_armed = True
     else:
       self.lat_armed = False
       self.lat_user_off = False
 
-    self._prev_main = main_on
+    # Refuse new arming while a NO_ENTRY condition is present
+    if no_entry and not prev_armed and self.lat_armed:
+      self.lat_armed = False
 
-    # Hard blockers disengage lateral immediately
-    if hard_blocked or CS.steerFaultPermanent or CS.steerFaultTemporary or not CS.canValid:
+    self._prev_main = main_on
+    self._prev_sd_enabled = bool(selfdrive_enabled)
+
+    # Hard & soft faults immediately disengage AND disarm lateral (never auto-resume when fault clears)
+    if hard_blocked or soft_blocked or CS.steerFaultPermanent or CS.steerFaultTemporary or not CS.canValid:
+      self.lat_armed = False
       self.enabled = False
       self.active = False
       self.paused = False
@@ -124,7 +133,7 @@ class MadsController:
       self._publish(main_on, selfdrive_enabled)
       return False, False, False
 
-    # Silent pause conditions (auto-resume when cleared): wrong gear, reverse, door at standstill, brake hold, park brake
+    # Silent pause conditions (auto-resume when cleared): wrong gear, reverse, door open, brake hold, park brake
     wrong_gear = CS.gearShifter not in (GearShifter.drive, GearShifter.sport, GearShifter.low, GearShifter.eco, GearShifter.manumatic)
     silent_pause = (
       wrong_gear
@@ -142,12 +151,13 @@ class MadsController:
 
   def _publish(self, main_on: bool, long_enabled: bool) -> None:
     now = time.monotonic()
-    key = (self.enabled, self.active, self.paused, bool(main_on))
+    key = (self.feature_enabled, self.enabled, self.active, self.paused, bool(main_on))
     if key == self._last_written and (now - self._last_write_t) < 0.05:
       return
     self._last_written = key
     self._last_write_t = now
     write_mads_state(
+      feature_enabled=self.feature_enabled,
       enabled=self.enabled,
       active=self.active,
       paused=self.paused,
@@ -158,8 +168,10 @@ class MadsController:
 
 def write_mads_state(*, enabled: bool, active: bool, paused: bool,
                      main_on: bool, lat_active: bool | None = None,
-                     long_active: bool = False, blinker_paused: bool = False) -> None:
+                     long_active: bool = False, blinker_paused: bool = False,
+                     feature_enabled: bool = True) -> None:
   payload = {
+    "feature_enabled": bool(feature_enabled),
     "enabled": bool(enabled),
     "active": bool(active),
     "paused": bool(paused),
@@ -185,6 +197,7 @@ def read_mads_state(max_age: float = MADS_STALE_S) -> MadsSnapshot:
     if time.monotonic() - ts > max_age:
       return MadsSnapshot()
     return MadsSnapshot(
+      feature_enabled=bool(d.get("feature_enabled", True)),
       enabled=bool(d.get("enabled", False)),
       active=bool(d.get("active", False)),
       paused=bool(d.get("paused", False)),

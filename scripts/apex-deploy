@@ -11,6 +11,7 @@
 #
 # Env: DEVICE=comma@192.168.86.52
 set -euo pipefail
+SELF="$(cd "$(dirname "$0")" && pwd)/$(basename "$0")"
 cd "$(git rev-parse --show-toplevel)"
 DEVICE="${DEVICE:-comma@192.168.86.52}"
 DATA="${DATA:-/data}"
@@ -23,9 +24,25 @@ die() { echo "ERROR: $*" >&2; exit 1; }
 want_agnos=$(sed -n 's/^ *export AGNOS_VERSION="\([^"]*\)".*/\1/p' launch_env.sh | head -1)
 [[ -n "$want_agnos" ]] || die "could not read AGNOS_VERSION from launch_env.sh"
 
-offroad() { [[ "$(run "cat $DATA/params/d/IsOnroad 2>/dev/null || echo 0")" != 1 ]] || die "car is onroad; turn it off first"; }
+# Fail closed: require IsOffroad == 1 before any staging/flashing/activation
+offroad() { [[ "$(run "cat $DATA/params/d/IsOffroad 2>/dev/null || echo 0" | tr -d '[:space:]')" == "1" ]] || die "car is not offroad (IsOffroad != 1); park and turn ignition off first"; }
 have_agnos() { run 'cat /VERSION'; }
-agnos_ready() { run "cd $STAGE && PYTHONPATH=$STAGE $PY openpilot/common/hardware/comma/agnos.py --verify $MANIFEST"; }
+# Verify inactive slot WITHOUT swapping active boot slot (agnos.py --verify swaps!)
+agnos_verified() {
+  run "cd $STAGE && PYTHONPATH=$STAGE $PY -c '
+import sys
+from openpilot.common.hardware.comma.agnos import get_target_slot_number, verify_agnos_update
+sys.exit(0 if verify_agnos_update(\"$MANIFEST\", get_target_slot_number()) else 1)
+'"
+}
+agnos_swap_slot() {
+  run "cd $LIVE && PYTHONPATH=$LIVE $PY -c '
+import logging
+from openpilot.common.hardware.comma.agnos import get_target_slot_number, swap
+logging.basicConfig(level=logging.INFO)
+swap(\"$MANIFEST\", get_target_slot_number(), logging.getLogger(\"agnos\"))
+'"
+}
 
 case "${1:-}" in
   stage)
@@ -50,29 +67,36 @@ case "${1:-}" in
     run "test -f $STAGE/.git/apex-staged" || die "run stage first"
     if [[ "$(have_agnos)" == "$want_agnos" ]]; then echo ">> already on AGNOS $want_agnos"; exit 0; fi
     run "cd $STAGE && PYTHONPATH=$STAGE $PY openpilot/common/hardware/comma/agnos.py $MANIFEST" || die "AGNOS download failed; running OS untouched"
-    agnos_ready || die "AGNOS did not verify; re-run agnos"
-    echo ">> AGNOS $want_agnos verified in inactive slot. Next: scripts/apex-deploy activate"
+    agnos_verified || die "AGNOS did not verify in inactive slot; re-run agnos"
+    echo ">> AGNOS $want_agnos verified in inactive slot (active slot unchanged). Next: scripts/apex-deploy activate"
     ;;
   activate)
     offroad
     [[ "$(run "cat $STAGE/.git/apex-staged 2>/dev/null")" == "$(git rev-parse HEAD)" ]] || die "stage has not completed for this commit"
-    [[ "$(have_agnos)" == "$want_agnos" ]] || agnos_ready || die "run agnos first"
+    need_swap=0
+    if [[ "$(have_agnos)" != "$want_agnos" ]]; then
+      agnos_verified || die "AGNOS $want_agnos not verified in inactive slot; run agnos first"
+      need_swap=1
+    fi
     ts=$(date +%Y%m%d-%H%M%S)
     run "set -e; tar -C $DATA --warning=no-file-changed -czf $DATA/apex_params_$ts.tgz params || [ \$? -eq 1 ]; cat /VERSION > $DATA/apex_prev_agnos"
     run "set -e; mv $LIVE $DATA/openpilot_prev_$ts; mv $STAGE $LIVE || { mv $DATA/openpilot_prev_$ts $LIVE; exit 1; }; echo $ts > $DATA/apex_prev_ts; sync"
+    if [[ "$need_swap" == 1 ]]; then
+      agnos_swap_slot || die "tree swapped but AGNOS slot swap failed; run rollback before rebooting"
+    fi
     echo ">> ACTIVATED. Now reboot:  ssh $DEVICE sudo reboot"
     echo "   (Note: Panda H7 will auto-flash MADS debug firmware on first boot in ~2s.)"
     echo "   Then run:  scripts/apex-deploy finish"
     ;;
   finish)
     for _ in $(seq "${TRIES:-60}"); do
-      [[ "$(have_agnos 2>/dev/null)" == "$want_agnos" ]] && run "pgrep -f manager.py >/dev/null" 2>/dev/null && { ready=1; break; }
-      sleep "${WAIT:-10}"
+      [[ "$(have_agnos 2>/dev/null)" == "$want_agnos" ]] && run "pgrep -f manager.py >/dev/null && curl -sf http://127.0.0.1:8888/api/version >/dev/null" 2>/dev/null && { ready=1; break; }
+      sleep "${WAIT:-5}"
     done
     [[ "${ready:-0}" == 1 ]] || die "boot has not finished (AGNOS: $(have_agnos 2>/dev/null || echo unreachable))"
     run "mkdir -p $DATA/apex/jetlink && printf 1 > $DATA/apex/jetlink/JetlinkMode && printf 0 > $DATA/apex/jetlink/JetlinkChargePhone"
     run "printf 1 > $DATA/params/d/DisableUpdates" || true
-    exec "$0" verify
+    exec "$SELF" verify
     ;;
   verify)
     run "DATA=$DATA WANT=$want_agnos HEAD_WANT=$(git rev-parse HEAD) bash -s" <<'REMOTE'

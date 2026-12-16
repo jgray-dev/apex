@@ -140,12 +140,19 @@ static void hyundai_rx_hook(const CANPacket_t *msg) {
     bool cruise_engaged = ((GET_BYTES_LE(msg, 0, 4) >> 13) & 0x3U) != 0U;
     hyundai_common_cruise_state_check(cruise_engaged);
   }
-  // apex: MADS independent lateral permission tracks MainMode_ACC (SCC11) on stock-SCC
+  // apex: MADS independent lateral permission tracks MainMode_ACC (SCC11) edges on stock-SCC
   if (!safety_setup.hyundai_longitudinal && msg_matches(msg, 0x420U, safety_setup.hyundai_camera_scc ? 2U : 0U)) {
     bool main_on = GET_BIT(msg, 0U);
-    safety.acc_main_on = main_on;
+    if (!main_on) {
+      safety.acc_main_on = false;
+    } else if (!safety.hyundai_main_on_prev) {
+      safety.acc_main_on = true;
+    } else {
+      // keep latched state (prevents auto-resume after fault without re-toggling Main)
+    }
+    safety.hyundai_main_on_prev = main_on;
     safety.lateral_controls_allowed = ((safety_setup.alternative_experience & ALT_EXP_MADS) != 0) &&
-                                      main_on && !safety.safety_rx_checks_invalid && !safety.relay_malfunction;
+                                      safety.acc_main_on && !safety.safety_rx_checks_invalid && !safety.relay_malfunction;
   }
 
   if (msg_matches(msg, 0x251U, 0U)) {
@@ -184,12 +191,14 @@ static void hyundai_rx_hook(const CANPacket_t *msg) {
 
   if (msg_matches(msg, 0x394U, 0U)) {
     safety.brake_pressed = ((msg->data[5] >> 5U) & 0x3U) == 0x2U;
-    // apex: MADS independent lateral permission tracks TCS13.ACCEnable == 0 on OP-longitudinal
+    // apex: on OP-longitudinal, TCS13.ACCEnable != 0 is a hard ACC fault -> drop MADS lateral
+    // (never auto-arm from ACCEnable == 0; arming requires Main or SET/RES press in CLU11)
     if (safety_setup.hyundai_longitudinal) {
-      bool acc_main = ((msg->data[5] >> 3U) & 0x3U) == 0U;
-      safety.acc_main_on = acc_main;
-      safety.lateral_controls_allowed = ((safety_setup.alternative_experience & ALT_EXP_MADS) != 0) &&
-                                        acc_main && !safety.safety_rx_checks_invalid && !safety.relay_malfunction;
+      bool acc_ok = ((msg->data[5] >> 3U) & 0x3U) == 0U;
+      if (!acc_ok) {
+        safety.acc_main_on = false;
+        safety.lateral_controls_allowed = false;
+      }
     }
   }
 }

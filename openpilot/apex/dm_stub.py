@@ -32,8 +32,6 @@ def dm_stub_thread() -> None:
     state.lockout = False
     state.alwaysOnLockout = False
     state.alwaysOn = False
-    state.awarenessPercent = 100
-    state.driverInteracting = True
     state.visionPolicyState.alwaysOnSleep.warning = False
     state.visionPolicyState.uncertainOffroadAlertPercent = 0
     pm.send("driverMonitoringState", dat)

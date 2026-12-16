@@ -294,6 +294,8 @@ typedef struct {
   struct sample_t vehicle_speed_2;
   bool vehicle_moving;
   bool acc_main_on; // referred to as "ACC off" in ISO 15622:2018
+  bool hyundai_main_button_prev;  // apex: Cruise Main button edge detector for OP-long MADS
+  bool hyundai_main_on_prev;      // apex: SCC11 MainMode_ACC edge detector for stock-SCC MADS
   uint8_t cruise_button_prev;
   bool safety_rx_checks_invalid;
 

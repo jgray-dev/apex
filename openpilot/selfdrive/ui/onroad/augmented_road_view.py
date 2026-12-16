@@ -55,6 +55,9 @@ class AugmentedRoadView(CameraView):
     self._apex_edge_glow = EdgeGlow()
     self._apex_follow_line = FollowLine()
     self._apex_overlays = ApexHudOverlays()
+    self._apex_cfg_t = 0.0
+    self._apex_show_edge_glow = True
+    self._apex_show_follow_bar = True
 
   def _render(self, rect):
     # Only render when system is started to avoid invalid data access
@@ -88,25 +91,30 @@ class AugmentedRoadView(CameraView):
 
     # Draw all UI overlays
     self.model_renderer.render(self._content_rect)
-    self._apex_follow_line.draw(self.model_renderer, ui_state.sm, self._content_rect)  # apex: 3D follow bar
-    # apex: Edge Glow + Blinker/BSD Side Glows (with MADS-aware status colors)
+    now_t = time.monotonic()
+    if now_t - self._apex_cfg_t >= 5.0:
+      self._apex_cfg_t = now_t
+      cfg = apex.load_config()
+      self._apex_show_edge_glow = bool(cfg.get("edge_glow", True))
+      self._apex_show_follow_bar = bool(cfg.get("follow_bar", True))
+    if self._apex_show_follow_bar:
+      self._apex_follow_line.draw(self.model_renderer, ui_state.sm, self._content_rect)  # apex: 3D follow bar
+    # apex: Edge Glow + Blinker/BSD Side Glows (uses true CC.latActive/longActive -> zero flicker)
     sm = ui_state.sm
     cs = sm['carState']
     cc = sm['carControl']
-    mads = read_mads_state() if apex.MADS_ENABLED else None
-    lat_on = bool(cc.latActive or (mads is not None and mads.lat_active))
-    long_on = bool(cc.longActive or (mads is not None and mads.long_active))
-    self._apex_edge_glow.render(
-      self._content_rect,
-      lat_active=lat_on,
-      long_active=long_on,
-      override=bool(ui_state.status == UIStatus.OVERRIDE or cs.steeringPressed),
-      left_blinker=bool(cs.leftBlinker),
-      right_blinker=bool(cs.rightBlinker),
-      left_bsd=bool(cs.leftBlindspot),
-      right_bsd=bool(cs.rightBlindspot),
-      time_s=time.monotonic(),
-    )
+    if self._apex_show_edge_glow:
+      self._apex_edge_glow.render(
+        self._content_rect,
+        lat_active=bool(cc.latActive),
+        long_active=bool(cc.longActive),
+        override=bool(ui_state.status == UIStatus.OVERRIDE or cs.steeringPressed),
+        left_blinker=bool(cs.leftBlinker),
+        right_blinker=bool(cs.rightBlinker),
+        left_bsd=bool(cs.leftBlindspot),
+        right_bsd=bool(cs.rightBlindspot),
+        time_s=now_t,
+      )
     self._hud_renderer.render(self._content_rect)
     self._apex_overlays.render(self._content_rect, sm, ui_state.is_metric)  # apex: brake dot, SLA sign, Jetlink pill
     self.alert_renderer.render(self._content_rect)

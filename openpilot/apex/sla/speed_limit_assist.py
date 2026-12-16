@@ -24,7 +24,7 @@ import time
 
 from opendbc.car.structs import car
 from openpilot.apex import load_config
-from openpilot.apex.sla.shm import MapSpeedSnapshot, read_map_speed, read_sla_state, write_sla_state
+from openpilot.apex.sla.shm import MapSpeedSnapshot, drain_sla_buttons, push_sla_buttons, read_map_speed, read_sla_state, write_sla_state
 from openpilot.common.constants import CV
 
 DT_MDL = 0.05  # 20 Hz planner/model tick (stdlib-only, no setproctitle import)
@@ -121,6 +121,7 @@ class SpeedLimitAssist:
     self._driver_adjust = False
     self._driver_displaced = False
     self._hold_deadline = {"plus": 0.0, "minus": 0.0}
+    self._btn_ring_seq = 0
 
   def refresh_config(self, force: bool = False) -> None:
     now = time.monotonic()
@@ -171,15 +172,25 @@ class SpeedLimitAssist:
   def observe_buttons(self, button_events) -> None:
     now = time.monotonic()
     for b in button_events:
-      btype = getattr(b.type, "raw", b.type)
+      if isinstance(b, tuple):
+        btype, pressed = b[0], bool(b[1])
+      else:
+        btype = getattr(b.type, "raw", b.type)
+        pressed = bool(b.pressed)
       if btype in CRUISE_BUTTONS_PLUS or btype in CRUISE_BUTTONS_MINUS:
         self._button_frames = BUTTON_INTENT_FRAMES
-      if b.pressed:
+      if pressed:
         continue
       if btype in CRUISE_BUTTONS_PLUS:
         self._hold_deadline["plus"] = now + CONFIRM_HOLD
       elif btype in CRUISE_BUTTONS_MINUS:
         self._hold_deadline["minus"] = now + CONFIRM_HOLD
+
+  def observe_button_ring(self) -> None:
+    """Drain all 100 Hz button events pushed by card/SlaCruiseBridge since last 20 Hz tick."""
+    self._btn_ring_seq, evs = drain_sla_buttons(self._btn_ring_seq)
+    if evs:
+      self.observe_buttons(evs)
 
   def _button_event_recent(self) -> bool:
     return self._button_frames > 0
@@ -466,6 +477,7 @@ class SlaCruiseBridge:
   def __init__(self):
     self._prev_state = "disabled"
     self._ramp_hold_frames = 0
+    self._held_buttons: set[int] = set()
     self._snap = read_sla_state()
 
   def pre_active_confirm(self, button_type, long_press: bool = False) -> bool:
@@ -485,10 +497,24 @@ class SlaCruiseBridge:
     self._snap = snap
     sla_active = snap.valid and snap.state in ACTIVE_STATES and self._prev_state in ACTIVE_STATES
 
-    if any(b.pressed for b in CS.buttonEvents):
-      self._ramp_hold_frames = 60  # ~0.6 s at 100 Hz
+    if CS.buttonEvents:
+      push_sla_buttons(CS.buttonEvents)
+      for b in CS.buttonEvents:
+        btype = getattr(b.type, "raw", b.type)
+        try:
+          bi = int(btype)
+        except (TypeError, ValueError):
+          continue
+        if b.pressed:
+          self._held_buttons.add(bi)
+        else:
+          self._held_buttons.discard(bi)
+      self._ramp_hold_frames = 60  # ~0.6 s grace after last button edge
 
-    if self._ramp_hold_frames > 0:
+    # Keep hold active for entire duration of a long press so SLA never snaps speed back
+    if self._held_buttons:
+      self._ramp_hold_frames = 60
+    elif self._ramp_hold_frames > 0:
       self._ramp_hold_frames -= 1
     elif enabled and sla_active and snap.v_cruise_target > 0.0:
       disp = round(snap.v_cruise_target * (CV.MS_TO_KPH if is_metric else CV.MS_TO_MPH))

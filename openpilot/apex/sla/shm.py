@@ -14,6 +14,7 @@ from pathlib import Path
 
 MAP_SHM_PATH = Path("/dev/shm/apex_map")
 SLA_SHM_PATH = Path("/dev/shm/apex_sla")
+SLA_BTN_SHM_PATH = Path("/dev/shm/apex_sla_btn")
 
 MAP_STALE_S = 2.0   # mapd updates at 1 Hz; tolerates one dropped tick
 SLA_STALE_S = 0.5   # plannerd writes at 20 Hz; 10 missed ticks -> safe inactive default
@@ -126,3 +127,52 @@ def read_sla_state(max_age: float = SLA_STALE_S) -> SlaSnapshot:
     )
   except (OSError, ValueError, TypeError):
     return SlaSnapshot()
+
+
+_btn_ring_seq = 0
+_btn_ring_buf: list[list] = []
+
+
+def push_sla_buttons(button_events) -> None:
+  """Called at 100 Hz from card/SlaCruiseBridge so 20 Hz plannerd never misses a button tap."""
+  global _btn_ring_seq
+  if not button_events:
+    return
+  now = time.monotonic()
+  for b in button_events:
+    btype = getattr(b.type, "raw", b.type)
+    try:
+      btype_int = int(btype)
+    except (TypeError, ValueError):
+      continue
+    _btn_ring_seq += 1
+    _btn_ring_buf.append([_btn_ring_seq, btype_int, bool(b.pressed), now])
+  if len(_btn_ring_buf) > 32:
+    del _btn_ring_buf[:-32]
+  _atomic_write(SLA_BTN_SHM_PATH, {"seq": _btn_ring_seq, "events": _btn_ring_buf, "ts": now})
+
+
+def drain_sla_buttons(last_seq: int, max_age: float = 2.0) -> tuple[int, list[tuple[int, bool]]]:
+  """Called at 20 Hz from plannerd/SpeedLimitAssist to consume all unseen 100 Hz button events."""
+  try:
+    d = json.loads(SLA_BTN_SHM_PATH.read_text(encoding="utf-8"))
+    seq = int(d.get("seq", 0))
+    ts = float(d.get("ts", 0.0))
+    now = time.monotonic()
+    if seq <= last_seq:
+      # Handle writer restart (seq reset to smaller number)
+      if seq < last_seq and (-1.0 < now - ts <= max_age):
+        last_seq = 0
+      else:
+        return last_seq, []
+    if not (-1.0 < now - ts <= max_age):
+      return seq, []
+    out: list[tuple[int, bool]] = []
+    for item in d.get("events", []):
+      if isinstance(item, list) and len(item) >= 3:
+        es = int(item[0])
+        if es > last_seq:
+          out.append((int(item[1]), bool(item[2])))
+    return seq, out
+  except (OSError, ValueError, TypeError):
+    return last_seq, []

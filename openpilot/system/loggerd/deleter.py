@@ -46,27 +46,61 @@ def get_preserved_segments(dirs_by_creation: list[str]) -> set[str]:
   return preserved
 
 
+_last_meta_err_t = 0.0
+
+
 def deleter_step() -> tuple[bool, str | None]:
+  global _last_meta_err_t
+  import time
+  log_root = Paths.log_root()
   out_of_bytes = get_available_bytes(default=MIN_BYTES + 1) < MIN_BYTES
   out_of_percent = get_available_percent(default=MIN_PERCENT + 1) < MIN_PERCENT
   out_of_space = out_of_percent or out_of_bytes
-  if not out_of_space:
+
+  # apex: read saved drives under lock (fail closed + rate-limit error log without 0.1s spin)
+  try:
+    with drive_retention.locked_saved(log_root) as saved_routes:
+      saved_copy = set(saved_routes)
+  except Exception:
+    now = time.monotonic()
+    if now - _last_meta_err_t >= 60.0:
+      _last_meta_err_t = now
+      cloudlog.exception("apex/deleter: saved-drive metadata unreadable, pausing deletion")
     return False, None
 
-  dirs = listdir_by_creation(Paths.log_root())
+  dirs = listdir_by_creation(log_root)
+
+  # apex: enforce 7-day retention on unsaved drives even when disk space is healthy
+  if not out_of_space:
+    try:
+      expired = drive_retention.expired_routes(log_root, dirs, time.time()) - saved_copy
+    except Exception:
+      expired = set()
+    if not expired:
+      return False, None
+    for delete_dir in dirs:
+      route_name = drive_retention.segment_route(delete_dir)
+      if not route_name or route_name not in expired or route_name in saved_copy:
+        continue
+      delete_path = os.path.join(log_root, delete_dir)
+      try:
+        if any(name.endswith(".lock") for name in os.listdir(delete_path)):
+          continue
+        cloudlog.info(f"deleting expired {delete_path}")
+        shutil.rmtree(delete_path)
+        return True, delete_path
+      except OSError:
+        cloudlog.exception(f"issue deleting expired {delete_path}")
+    return False, None
+
   preserved_dirs = get_preserved_segments(dirs)
-  try:  # apex: protect Web UI saved drives from deletion (fail closed if metadata unreadable)
-    saved_routes = drive_retention.read_saved(Paths.log_root())
-  except Exception:
-    cloudlog.exception("apex/deleter: saved-drive metadata unreadable, pausing deletion")
-    return True, None
 
   # remove the earliest directory we can
   for delete_dir in sorted(dirs, key=lambda d: (d in DELETE_LAST, d in preserved_dirs)):
     route_name = drive_retention.segment_route(delete_dir)
-    if route_name and route_name in saved_routes:
+    if route_name and route_name in saved_copy:
       continue
-    delete_path = os.path.join(Paths.log_root(), delete_dir)
+    delete_path = os.path.join(log_root, delete_dir)
 
     if any(name.endswith(".lock") for name in os.listdir(delete_path)):
       continue

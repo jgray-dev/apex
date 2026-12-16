@@ -7,6 +7,7 @@ while IsOffroad continues to read standard Openpilot Params.
 from __future__ import annotations
 
 import functools
+import json
 import os
 from pathlib import Path
 
@@ -17,12 +18,51 @@ UNSUPPORTED = "Jetlink requires a comma 3, comma 3X or comma 4"
 JETLINK_STATE_DIR = CONFIG_DIR / "jetlink"
 _MODE_MAP = {"off": "0", "0": "0", "usb": "1", "1": "1", "ios": "2", "2": "2"}
 _APEX_KEYS = frozenset({"JetlinkMode", "JetlinkProgress", "JetlinkSpec", "JetlinkModel", "JetlinkChargePhone"})
+_JSON_KEYS = frozenset({"JetlinkProgress", "JetlinkSpec", "JetlinkModel"})
 
 
-def _read_apex_key(key: str) -> str | None:
+def ensure_jetlink_dir(real_params_dir: Path | None = None) -> Path:
+  """Materialize Jetlink default keys & symlink IsOffroad into JETLINK_STATE_DIR
+  so jetlink's FileParams/Settings reads live IsOffroad and Apex keys with zero params_keys.h edits."""
+  JETLINK_STATE_DIR.mkdir(parents=True, exist_ok=True)
+  cfg = load_config()
+  mode_path = JETLINK_STATE_DIR / "JetlinkMode"
+  if not mode_path.exists():
+    val = _MODE_MAP.get(str(cfg.get("jetlink_mode", "usb")).lower(), "1")
+    tmp = mode_path.with_suffix(".tmp")
+    tmp.write_text(val, encoding="utf-8")
+    os.replace(tmp, mode_path)
+  chg_path = JETLINK_STATE_DIR / "JetlinkChargePhone"
+  if not chg_path.exists():
+    val = "1" if cfg.get("jetlink_charge_phone", False) else "0"
+    tmp = chg_path.with_suffix(".tmp")
+    tmp.write_text(val, encoding="utf-8")
+    os.replace(tmp, chg_path)
+  if real_params_dir is not None:
+    offroad_link = JETLINK_STATE_DIR / "IsOffroad"
+    target = real_params_dir / "IsOffroad"
+    try:
+      if offroad_link.is_symlink():
+        if os.readlink(offroad_link) != str(target):
+          offroad_link.unlink()
+          offroad_link.symlink_to(target)
+      elif not offroad_link.exists():
+        offroad_link.symlink_to(target)
+    except OSError:
+      pass
+  return JETLINK_STATE_DIR
+
+
+def _read_apex_key(key: str):
   path = JETLINK_STATE_DIR / key
   try:
-    return path.read_text(encoding="utf-8")
+    text = path.read_text(encoding="utf-8")
+    if key in _JSON_KEYS:
+      try:
+        return json.loads(text)
+      except ValueError:
+        return None
+    return text
   except OSError:
     pass
   cfg = load_config()
@@ -37,7 +77,9 @@ def _write_apex_key(key: str, value) -> None:
   JETLINK_STATE_DIR.mkdir(parents=True, exist_ok=True)
   path = JETLINK_STATE_DIR / key
   tmp = path.with_suffix(".tmp")
-  if isinstance(value, bool):
+  if key in _JSON_KEYS or isinstance(value, (dict, list)):
+    text = json.dumps(value)
+  elif isinstance(value, bool):
     text = "1" if value else "0"
   elif isinstance(value, bytes):
     text = value.decode("utf-8", errors="replace")
@@ -83,6 +125,9 @@ def _adapter_class():
       charge_phone="JetlinkChargePhone",
     )
     IN_CONTROL_SERVICES = ("carState", "carControl", "selfdriveState")
+
+    def params_dir(self) -> Path:
+      return ensure_jetlink_dir(super().params_dir())
 
     def get(self, key: str):
       if key in _APEX_KEYS:

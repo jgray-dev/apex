@@ -80,21 +80,49 @@ def _storage_info() -> dict:
   }
 
 
+def _is_offroad() -> bool:
+  """Fail closed: only allow flash/reboot/restart when IsOffroad == '1'."""
+  if os.environ.get("APEX_TEST_OFFROAD") == "1":
+    return True
+  try:
+    return Path("/data/params/d/IsOffroad").read_text(encoding="utf-8").strip() == "1"
+  except OSError:
+    return False
+
+
+def _same_origin(headers: dict[str, str]) -> bool:
+  """Reject cross-origin browser requests (blocks CSRF / cross-site WebSocket hijacking)."""
+  origin = headers.get("origin", "").strip()
+  if not origin:
+    return True
+  host = headers.get("host", "").strip().lower()
+  if not host:
+    return False
+  try:
+    parsed = urlparse(origin)
+    return parsed.scheme in ("http", "https") and parsed.netloc.lower() == host
+  except Exception:
+    return False
+
+
 def _list_branches() -> dict:
   _run_git(["fetch", "origin", "--prune"], timeout=20.0)
   rc, out = _run_git([
     "for-each-ref",
     "--sort=-committerdate",
-    "--format=%(refname:short)|%(committerdate:relative)|%(subject)",
+    "--format=%(refname:short)|%(committerdate:iso-strict)|%(subject)",
     "refs/remotes/origin",
   ], timeout=10.0)
   branches = []
   if rc == 0:
     for line in out.splitlines():
       parts = line.split("|", 2)
-      if not parts or parts[0].endswith("/HEAD"):
+      ref = parts[0] if parts else ""
+      if not ref or ref == "origin" or ref.endswith("/HEAD"):
         continue
-      name = parts[0].removeprefix("origin/")
+      name = ref.removeprefix("origin/")
+      if not name or name == "HEAD":
+        continue
       branches.append({
         "name": name,
         "date": parts[1] if len(parts) > 1 else "",
@@ -105,11 +133,16 @@ def _list_branches() -> dict:
 
 
 def _flash_branch(branch: str) -> tuple[int, dict]:
+  if not _is_offroad():
+    return 409, {"ok": False, "error": "Car is onroad; park and turn ignition off before flashing"}
   if not branch or not BRANCH_RE.fullmatch(branch) or ".." in branch or branch.startswith("-"):
     return 400, {"ok": False, "error": "Invalid branch name"}
   rc, out = _run_git(["fetch", "origin", branch], timeout=60.0)
   if rc != 0:
     return 500, {"ok": False, "error": f"git fetch failed: {out}"}
+  rc_pre, pre_out = _run_git(["ls-tree", "--name-only", f"origin/{branch}", "prebuilt"], timeout=10.0)
+  if rc_pre != 0 or "prebuilt" not in pre_out.splitlines():
+    return 400, {"ok": False, "error": f"Branch '{branch}' is missing the prebuilt marker (refusing to trigger on-device compile)"}
   rc, out = _run_git(["checkout", "-B", branch, f"origin/{branch}"], timeout=30.0)
   if rc != 0:
     return 500, {"ok": False, "error": f"git checkout failed: {out}"}
@@ -244,27 +277,64 @@ def _ws_frame(payload: bytes, opcode: int = 1) -> bytes:
   return bytes(hdr) + payload
 
 
-async def _ws_read_frame(reader: asyncio.StreamReader) -> tuple[int, bytes] | None:
-  try:
-    hdr = await reader.readexactly(2)
-  except (asyncio.IncompleteReadError, ConnectionError):
-    return None
-  opcode = hdr[0] & 0x0F
-  masked = bool(hdr[1] & 0x80)
-  length = hdr[1] & 0x7F
-  if length == 126:
-    length = struct.unpack("!H", await reader.readexactly(2))[0]
-  elif length == 127:
-    length = struct.unpack("!Q", await reader.readexactly(8))[0]
-  mask = await reader.readexactly(4) if masked else b""
-  data = bytearray(await reader.readexactly(length))
-  if masked:
+_WS_MAX_PAYLOAD = 1024 * 1024
+
+
+async def _ws_read_message(reader: asyncio.StreamReader) -> tuple[int, bytes] | None:
+  """Read one complete masked RFC 6455 client message (handles continuation frames & caps size)."""
+  msg_opcode: int | None = None
+  chunks: list[bytes] = []
+  total = 0
+  while True:
+    try:
+      hdr = await reader.readexactly(2)
+    except (asyncio.IncompleteReadError, ConnectionError):
+      return None
+    fin = bool(hdr[0] & 0x80)
+    opcode = hdr[0] & 0x0F
+    masked = bool(hdr[1] & 0x80)
+    length = hdr[1] & 0x7F
+    if not masked:
+      return None  # RFC 6455: client->server frames MUST be masked
+    try:
+      if length == 126:
+        length = struct.unpack("!H", await reader.readexactly(2))[0]
+      elif length == 127:
+        length = struct.unpack("!Q", await reader.readexactly(8))[0]
+      if length > _WS_MAX_PAYLOAD or total + length > _WS_MAX_PAYLOAD:
+        return None
+      mask = await reader.readexactly(4)
+      data = bytearray(await reader.readexactly(length))
+    except (asyncio.IncompleteReadError, ConnectionError):
+      return None
     for i in range(length):
       data[i] ^= mask[i % 4]
-  return opcode, bytes(data)
+    payload = bytes(data)
+    if opcode >= 8:  # control frame (close/ping/pong) may interleave
+      return opcode, payload
+    if opcode != 0:
+      msg_opcode = opcode
+    elif msg_opcode is None:
+      return None  # unexpected continuation frame
+    chunks.append(payload)
+    total += length
+    if fin:
+      return msg_opcode, b"".join(chunks)
+
+
+def _write_all(fd: int, data: bytes) -> None:
+  mv = memoryview(data)
+  while mv:
+    written = os.write(fd, mv)
+    if written <= 0:
+      break
+    mv = mv[written:]
 
 
 async def _handle_terminal_ws(reader: asyncio.StreamReader, writer: asyncio.StreamWriter, headers: dict[str, str]) -> None:
+  if not _same_origin(headers):
+    await _send_bytes(writer, 403, b"cross-origin websocket forbidden", "text/plain")
+    return
   key = headers.get("sec-websocket-key", "").strip()
   if not key:
     await _send_bytes(writer, 400, b"missing websocket key", "text/plain")
@@ -289,6 +359,18 @@ async def _handle_terminal_ws(reader: asyncio.StreamReader, writer: asyncio.Stre
 
   loop = asyncio.get_running_loop()
   out_q: asyncio.Queue[bytes | None] = asyncio.Queue()
+  pty_closed = asyncio.Event()
+  reader_registered = True
+
+  def _stop_pty_reader() -> None:
+    nonlocal reader_registered
+    if reader_registered:
+      reader_registered = False
+      try:
+        loop.remove_reader(fd)
+      except Exception:
+        pass
+      out_q.put_nowait(None)
 
   def _on_pty_read() -> None:
     try:
@@ -296,24 +378,39 @@ async def _handle_terminal_ws(reader: asyncio.StreamReader, writer: asyncio.Stre
       if data:
         out_q.put_nowait(data)
       else:
-        out_q.put_nowait(None)
+        _stop_pty_reader()
     except OSError:
-      out_q.put_nowait(None)
+      _stop_pty_reader()
 
   loop.add_reader(fd, _on_pty_read)
 
   async def _pty_to_ws() -> None:
-    while True:
-      chunk = await out_q.get()
-      if chunk is None:
-        break
-      writer.write(_ws_frame(chunk, opcode=1))
+    try:
+      while True:
+        chunk = await out_q.get()
+        if chunk is None:
+          break
+        # Opcode 2 (binary) so split or non-UTF-8 PTY output never breaks WebSocket framing
+        writer.write(_ws_frame(chunk, opcode=2))
+        await writer.drain()
+      writer.write(_ws_frame(b"", opcode=8))
       await writer.drain()
+    except Exception:
+      pass
+    finally:
+      pty_closed.set()
 
   pump = asyncio.create_task(_pty_to_ws())
   try:
-    while True:
-      frame = await _ws_read_frame(reader)
+    while not pty_closed.is_set():
+      read_task = asyncio.create_task(_ws_read_message(reader))
+      wait_pty = asyncio.create_task(pty_closed.wait())
+      done, pending = await asyncio.wait({read_task, wait_pty}, return_when=asyncio.FIRST_COMPLETED)
+      for p in pending:
+        p.cancel()
+      if pty_closed.is_set():
+        break
+      frame = read_task.result()
       if frame is None:
         break
       opcode, data = frame
@@ -335,9 +432,9 @@ async def _handle_terminal_ws(reader: asyncio.StreamReader, writer: asyncio.Stre
               continue
           except Exception:
             pass
-        os.write(fd, data)
+        _write_all(fd, data)
   finally:
-    loop.remove_reader(fd)
+    _stop_pty_reader()
     pump.cancel()
     try:
       os.close(fd)
@@ -345,7 +442,10 @@ async def _handle_terminal_ws(reader: asyncio.StreamReader, writer: asyncio.Stre
       pass
     try:
       os.kill(pid, 9)
-      os.waitpid(pid, os.WNOHANG)
+    except OSError:
+      pass
+    try:
+      os.waitpid(pid, 0)
     except OSError:
       pass
 
@@ -379,8 +479,20 @@ async def _handle_client(reader: asyncio.StreamReader, writer: asyncio.StreamWri
       await _handle_terminal_ws(reader, writer, headers)
       return
 
+    # Enforce same-origin + JSON content-type on state-changing browser requests (blocks CSRF)
+    if method in ("POST", "PUT", "DELETE"):
+      if not _same_origin(headers):
+        await _send_json(writer, {"ok": False, "error": "cross-origin request forbidden"}, 403)
+        return
+
     content_len = int(headers.get("content-length", "0") or "0")
-    body = await asyncio.wait_for(reader.readexactly(content_len), timeout=15.0) if 0 < content_len <= 1024 * 1024 else b""
+    if content_len > 1024 * 1024:
+      await _send_json(writer, {"ok": False, "error": "body too large"}, 400)
+      return
+    body = await asyncio.wait_for(reader.readexactly(content_len), timeout=15.0) if content_len > 0 else b""
+    if method in ("POST", "PUT") and body and "application/json" not in headers.get("content-type", "").lower():
+      await _send_json(writer, {"ok": False, "error": "Content-Type must be application/json"}, 400)
+      return
 
     if path in ("/", "/index.html"):
       await _send_file(writer, str(WEB_DIR / "index.html"), "text/html; charset=utf-8")
@@ -425,11 +537,14 @@ async def _handle_client(reader: asyncio.StreamReader, writer: asyncio.StreamWri
 
     if path.startswith("/api/device/") and method == "POST":
       action = path.removeprefix("/api/device/")
+      if action in ("reboot", "restart") and not _is_offroad():
+        await _send_json(writer, {"ok": False, "error": "Car is onroad; park and turn ignition off first"}, 409)
+        return
       if action == "reboot":
         subprocess.Popen(["bash", "-c", "sleep 1 && sudo reboot"])
         await _send_json(writer, {"ok": True, "message": "Rebooting device..."})
       elif action == "restart":
-        subprocess.Popen(["bash", "-c", "sleep 1 && tmux kill-server || pkill -f manager.py"])
+        subprocess.Popen(["bash", "-c", "sleep 1 && (tmux kill-server 2>/dev/null || pkill -f manager.py)"])
         await _send_json(writer, {"ok": True, "message": "Restarting Apex..."})
       elif action == "maps":
         CONFIG_DIR.mkdir(parents=True, exist_ok=True)
@@ -444,7 +559,18 @@ async def _handle_client(reader: asyncio.StreamReader, writer: asyncio.StreamWri
     if path == "/api/drives" and method == "GET":
       def _load_drives():
         drives = drive_index.scan_routes(DATA_ROOT)
-        storage = _storage_info()
+        drives_bytes = sum(int(d.get("bytes", 0)) for d in drives)
+        saved_bytes = sum(int(d.get("bytes", 0)) for d in drives if d.get("saved"))
+        stats = drive_index.storage_stats(DATA_ROOT)
+        storage = {
+          "total": stats.get("total", 0),
+          "used": stats.get("used", 0),
+          "free": stats.get("free", 0),
+          "drives": drives_bytes,
+          "saved_bytes": saved_bytes,
+          "retention_days": drive_retention.RETENTION_DAYS,
+          "cleanup_interval": int(drive_retention.CLEANUP_INTERVAL),
+        }
         status = drive_index.realdata_status(DATA_ROOT)
         return {"drives": drives, "storage": storage, "status": status}
       await _send_json(writer, await loop.run_in_executor(_WORKER, _load_drives))
@@ -464,11 +590,11 @@ async def _handle_client(reader: asyncio.StreamReader, writer: asyncio.StreamWri
           has_ecam = any(os.path.isfile(os.path.join(drive_index.segment_path(route, s, DATA_ROOT) or "", "ecamera.hevc")) for s in segs)
           cams = []
           if has_qcam:
-            cams.append({"key": "qcamera", "label": "Road (Preview)", "playable": True})
+            cams.append({"key": "qcamera", "file": "qcamera.ts", "label": "Road (Preview)", "playable": True})
           if has_fcam:
-            cams.append({"key": "fcamera", "label": "Road (Full HEVC)", "playable": False})
+            cams.append({"key": "fcamera", "file": "fcamera.hevc", "label": "Road (Full HEVC)", "playable": False})
           if has_ecam:
-            cams.append({"key": "ecamera", "label": "Wide (Full HEVC)", "playable": False})
+            cams.append({"key": "ecamera", "file": "ecamera.hevc", "label": "Wide (Full HEVC)", "playable": False})
           return {"route": route, "saved": saved, "segments": segs, "cameras": cams}
         det = await loop.run_in_executor(_WORKER, _detail)
         if det is None:
@@ -479,7 +605,7 @@ async def _handle_client(reader: asyncio.StreamReader, writer: asyncio.StreamWri
       if sub == "" and method == "DELETE":
         try:
           removed, freed = await loop.run_in_executor(_WORKER, drive_index.delete_route, route, DATA_ROOT)
-          await _send_json(writer, {"ok": True, "removed": removed, "freed": freed})
+          await _send_json(writer, {"ok": True, "segments": removed, "bytes": freed, "removed": removed, "freed": freed})
         except drive_retention.SavedDriveError as e:
           await _send_json(writer, {"ok": False, "error": str(e)}, 409)
         except drive_retention.ActiveDriveError as e:
@@ -493,6 +619,8 @@ async def _handle_client(reader: asyncio.StreamReader, writer: asyncio.StreamWri
         try:
           res = await loop.run_in_executor(_WORKER, drive_index.set_route_saved, route, saved, DATA_ROOT)
           await _send_json(writer, {"ok": True, "route": route, "saved": res})
+        except FileNotFoundError as e:
+          await _send_json(writer, {"ok": False, "error": str(e)}, 404)
         except ValueError as e:
           await _send_json(writer, {"ok": False, "error": str(e)}, 400)
         return
@@ -510,11 +638,14 @@ async def _handle_client(reader: asyncio.StreamReader, writer: asyncio.StreamWri
           await _send_bytes(writer, 200, playlist.encode("utf-8"), "application/vnd.apple.mpegurl")
         return
       if sub == "timeline" and method == "GET":
-        tl = await loop.run_in_executor(_WORKER, drive_index.route_timeline, route, DATA_ROOT)
-        await _send_json(writer, tl or {"samples": []})
+        tl = await loop.run_in_executor(_WORKER, drive_index.route_timeline, route, DATA_ROOT, 8)
+        await _send_json(writer, tl or {"rows": [], "marks": [], "pending": []})
         return
       if sub == "download" and method == "GET":
         what = (qs.get("what", ["video"])[0] or "video").lower()
+        if what not in ("video", "data", "all"):
+          await _send_json(writer, {"error": "invalid what parameter"}, 400)
+          return
         segs = await loop.run_in_executor(_WORKER, drive_index.route_segments, route, DATA_ROOT)
         if not segs:
           await _send_json(writer, {"error": "not found"}, 404)
@@ -525,10 +656,11 @@ async def _handle_client(reader: asyncio.StreamReader, writer: asyncio.StreamWri
           files = ("qlog.zst", "rlog.zst", "qlog", "rlog")
         else:
           files = ("qcamera.ts", "fcamera.hevc", "ecamera.hevc", "qlog.zst", "rlog.zst")
+        safe_route = re.sub(r"[^A-Za-z0-9._-]", "_", route)
         hdr = (
           _http_status_line(200)
           + "Content-Type: application/x-tar\r\n"
-          + f'Content-Disposition: attachment; filename="{route}-{what}.tar"\r\n'
+          + f'Content-Disposition: attachment; filename="{safe_route}-{what}.tar"\r\n'
           + "Transfer-Encoding: chunked\r\n"
           + "Connection: close\r\n\r\n"
         )

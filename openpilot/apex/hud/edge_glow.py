@@ -19,19 +19,19 @@ GLOW_DEPTH = 120
 GLOW_ALPHA = 0.60
 VIG_DEPTH = 220
 VIG_ALPHA = 0.72
-STEP_PX = 4
+STEP_PX = 8
 
 SIDE_DEPTH = 150
-SIDE_SLICES = 26
+SIDE_SLICES = 22
 BLINK_HZ = 1.5
 BLINK_MIN_A = 0.18
 BLINK_MAX_A = 0.85
 BSD_ALPHA = 0.92
 BSD_CENTRE = 0.72
 BSD_EXTENT = 0.34
-SLIDE_RATE = 0.55
-SLIDE_FROM = 1.15
-ALPHA_TAU = 0.12
+SLIDE_RATE = 4.5
+SLIDE_FROM = 0.65
+ALPHA_TAU = 0.08
 
 ATTENTION = (0xFF, 0xB4, 0x54)
 HALT = (0xFF, 0x5A, 0x52)
@@ -46,7 +46,7 @@ COLOR_DISENGAGED = (0x12, 0x28, 0x39) # deep blue: disengaged
 KIND_NONE, KIND_BLINKER, KIND_BSD = 0, 1, 2
 
 _cache: dict = {}
-_CACHE_MAX = 24
+_CACHE_MAX = 128
 
 
 def _clamp(x: float, lo: float, hi: float) -> float:
@@ -54,7 +54,8 @@ def _clamp(x: float, lo: float, hi: float) -> float:
 
 
 def _rings(rect, depth: int, rgb: tuple[int, int, int], alpha0: float):
-  key = (int(rect.x), int(rect.y), int(rect.width), int(rect.height), depth, rgb, int(_clamp(alpha0, 0.0, 1.0) * 255))
+  a_bucket = int(_clamp(alpha0, 0.0, 1.0) * 64) * 4
+  key = (int(rect.x), int(rect.y), int(rect.width), int(rect.height), depth, rgb, a_bucket)
   hit = _cache.get(key)
   if hit is not None:
     return hit

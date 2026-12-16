@@ -15,7 +15,7 @@ from openpilot.common.constants import CV
 from openpilot.system.ui.lib.application import FontWeight, gui_app
 from openpilot.system.ui.lib.text_measure import measure_text_cached
 
-# E3: Quiet routine notices (keeps every fault, calibration, no-entry, FCW, and takeover alert)
+# E3: Quiet routine notices (keeps every fault, calibration, no-entry, FCW, speedTooHigh banner, and takeover alert)
 QUIET_ALERT_PREFIXES = (
   "preLaneChangeLeft/",
   "preLaneChangeRight/",
@@ -25,8 +25,7 @@ QUIET_ALERT_PREFIXES = (
   "userBookmarkNotPaired/",
   "startup/",
   "startupMaster/",
-  "reverseGear/",
-  "speedTooHigh/",
+  "reverseGear/permanent",
 )
 
 
@@ -49,6 +48,7 @@ class ApexHudOverlays:
     self._font_semi = gui_app.font(FontWeight.SEMI_BOLD)
     self._jetlink_feed = JetlinkStatusFeed()
     self._last_cfg_t = 0.0
+    self._show_brake_dot = True
     self._brake_cache: bool | None = None
     self._brake_t = 0.0
     self._sla_t = 0.0
@@ -56,11 +56,13 @@ class ApexHudOverlays:
 
   def render(self, rect, sm, is_metric: bool) -> None:
     now = time.monotonic()
-    if now - self._last_cfg_t >= 2.0:
+    if now - self._last_cfg_t >= 5.0:
       self._last_cfg_t = now
       self._jetlink_feed.set_enabled(link_on())
+      self._show_brake_dot = bool(apex.load_config().get("brake_dot", True))
 
-    self._draw_brake_dot(rect, sm, now)
+    if self._show_brake_dot:
+      self._draw_brake_dot(rect, sm, now)
     self._draw_sla_sign(rect, is_metric, now)
     self._draw_big_model_icon(rect, sm)
 
@@ -139,15 +141,15 @@ class ApexHudOverlays:
         rl.WHITE,
       )
 
-      # Pre-active tap-to-adopt directional chevron
+      # Pre-active tap-to-adopt directional chevron (centered below sign so it never overlaps upcoming chip)
       if sla.state == "preActive" and (sla.req_plus or sla.req_minus):
-        cx = x + w + 28
-        cy = y + h / 2
+        cx = float(x + w / 2)
+        cy = float(y + h + 28)
         amber = rl.Color(0xFF, 0xB4, 0x54, 245)
         if sla.req_plus:
-          rl.draw_triangle(rl.Vector2(cx, cy - 22), rl.Vector2(cx - 18, cy + 12), rl.Vector2(cx + 18, cy + 12), amber)
+          rl.draw_triangle_fan([(cx, cy - 18.0), (cx - 18.0, cy + 12.0), (cx + 18.0, cy + 12.0)], 3, amber)
         else:
-          rl.draw_triangle(rl.Vector2(cx - 18, cy - 12), rl.Vector2(cx, cy + 22), rl.Vector2(cx + 18, cy - 12), amber)
+          rl.draw_triangle_fan([(cx - 18.0, cy - 12.0), (cx, cy + 18.0), (cx + 18.0, cy - 12.0)], 3, amber)
 
       # Upcoming speed limit chip + 400 m countdown bar
       if sla.next_limit > 0.0 and 0.0 < sla.next_distance <= 400.0:
@@ -176,7 +178,8 @@ class ApexHudOverlays:
     try:
       big_active = False
       try:
-        big_active = bool(getattr(sm["modelV2"], "big", False))
+        model_alive = bool(sm.alive["modelV2"] and sm.seen["modelV2"]) if hasattr(sm, "alive") and hasattr(sm, "seen") else True
+        big_active = model_alive and bool(getattr(sm["modelV2"], "big", False))
       except Exception:
         big_active = False
       if not big_active:
@@ -193,38 +196,18 @@ class ApexHudOverlays:
       rl.draw_circle_v(rl.Vector2(cx, cy), 31.0, rl.Color(0x5C, 0xE1, 0xE6, 48))
       rl.draw_circle_v(rl.Vector2(cx, cy), 28.0, rl.Color(12, 14, 18, 185))
 
-      # Crisp 4-point neural star / spark (pure vector, zero text clutter)
+      # Crisp 4-point neural star / spark using raylib_nb.draw_triangle_fan (CCW screen winding)
       spark = rl.Color(0x6E, 0xF3, 0xD6, 245)
       outer = 17.0
       waist = 4.5
       # Top point
-      rl.draw_triangle(
-        rl.Vector2(cx, cy - outer),
-        rl.Vector2(cx - waist, cy),
-        rl.Vector2(cx + waist, cy),
-        spark,
-      )
+      rl.draw_triangle_fan([(cx, cy - outer), (cx - waist, cy), (cx + waist, cy)], 3, spark)
       # Bottom point
-      rl.draw_triangle(
-        rl.Vector2(cx - waist, cy),
-        rl.Vector2(cx, cy + outer),
-        rl.Vector2(cx + waist, cy),
-        spark,
-      )
+      rl.draw_triangle_fan([(cx - waist, cy), (cx, cy + outer), (cx + waist, cy)], 3, spark)
       # Left point
-      rl.draw_triangle(
-        rl.Vector2(cx - outer, cy),
-        rl.Vector2(cx, cy + waist),
-        rl.Vector2(cx, cy - waist),
-        spark,
-      )
+      rl.draw_triangle_fan([(cx - outer, cy), (cx, cy + waist), (cx, cy - waist)], 3, spark)
       # Right point
-      rl.draw_triangle(
-        rl.Vector2(cx + outer, cy),
-        rl.Vector2(cx, cy - waist),
-        rl.Vector2(cx, cy + waist),
-        spark,
-      )
+      rl.draw_triangle_fan([(cx + outer, cy), (cx, cy - waist), (cx, cy + waist)], 3, spark)
       # Bright core glint
       rl.draw_circle_v(rl.Vector2(cx, cy), 3.2, rl.Color(245, 255, 252, 255))
     except Exception:

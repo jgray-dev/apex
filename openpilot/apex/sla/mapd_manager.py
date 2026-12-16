@@ -149,7 +149,15 @@ def main() -> None:
         pos = {"latitude": lat, "longitude": lon, "bearing": bearing or 0.0}
         _write_mem("LastGPSPosition", json.dumps(pos))
 
-        raw_limit = _read_mem("MapSpeedLimit")
+        mapd_alive = proc is not None and proc.poll() is None
+        limit_path = MEM_PARAMS / "MapSpeedLimit"
+        limit_fresh = False
+        try:
+          limit_fresh = mapd_alive and (time.time() - limit_path.stat().st_mtime) <= 15.0
+        except OSError:
+          limit_fresh = False
+
+        raw_limit = _read_mem("MapSpeedLimit") if limit_fresh else ""
         try:
           cur_limit = float(raw_limit) if raw_limit else 0.0
         except ValueError:

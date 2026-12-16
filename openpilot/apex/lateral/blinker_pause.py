@@ -52,7 +52,6 @@ class BlinkerPauseLateral:
 
   def update(self, CS: car.CarState, **model_state) -> bool:
     """Returns True while lateral should stay paused."""
-    self.refresh_config()
     if not self.enabled:
       self.reset()
       return False

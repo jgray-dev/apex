@@ -258,6 +258,38 @@ class TestMadsController(unittest.TestCase):
     en, act, paused = mc.update(make_cs(main=False), False, False, True)
     self.assertEqual((en, act, paused), (False, False, False))
 
+    # Soft fault (e.g. espActive/commIssue) disarms lateral and does NOT auto-resume when cleared
+    en, act, paused = mc.update(make_cs(main=True), False, False, True)
+    self.assertEqual((en, act, paused), (True, True, False))
+    en, act, paused = mc.update(make_cs(main=True), False, False, True, soft_blocked=True)
+    self.assertEqual((en, act, paused), (False, False, False))
+    en, act, paused = mc.update(make_cs(main=True), False, False, True, soft_blocked=False)
+    self.assertEqual((en, act, paused), (False, False, False))
+
+    # OP-longitudinal never auto-arms on TCS13.ACCEnable==0 without explicit Main/LKAS/ACC press
+    cp_op = types.SimpleNamespace(passive=False, openpilotLongitudinalControl=True)
+    mc_op = MadsController(cp_op)
+    mc_op.feature_enabled = True
+    en, act, paused = mc_op.update(make_cs(main=True), False, False, True)
+    self.assertEqual((en, act, paused), (False, False, False))
+    cs_main_btn = make_cs(main=True)
+    cs_main_btn.buttonEvents = [types.SimpleNamespace(type=ButtonType.mainCruise, pressed=True)]
+    en, act, paused = mc_op.update(cs_main_btn, False, False, True)
+    self.assertEqual((en, act, paused), (True, True, False))
+
+  def test_dm_stub_valid_capnp_schema(self):
+    from openpilot.cereal import log
+    dat = log.Event.new_message()
+    state = dat.init("driverMonitoringState")
+    state.alertLevel = log.DriverMonitoringState.AlertLevel.none
+    state.lockout = False
+    state.alwaysOnLockout = False
+    state.alwaysOn = False
+    state.visionPolicyState.alwaysOnSleep.warning = False
+    state.visionPolicyState.uncertainOffroadAlertPercent = 0
+    self.assertFalse(state.lockout)
+    self.assertEqual(state.visionPolicyState.uncertainOffroadAlertPercent, 0)
+
 
 class TestSpeedLimitAssist(unittest.TestCase):
   def test_preactive_confirm_ratio_carry_and_ramp(self):
@@ -292,6 +324,43 @@ class TestSpeedLimitAssist(unittest.TestCase):
       sla.update(long_enabled=True, v_ego=22.0, a_ego=0.0, v_cruise_kph=50.0 * 1.60934, is_metric=False, map_snap=snap_approach, publish=False)
     self.assertLess(sla.v_cruise_target, 50.0 * 0.44704 - 0.6)
     self.assertTrue(sla.gas_gate_active)
+
+  def test_sla_button_ring_no_lost_taps_and_long_press(self):
+    from opendbc.car.structs import car
+    from openpilot.apex.sla import shm as sla_shm
+    from openpilot.apex.sla.speed_limit_assist import SlaCruiseBridge, SpeedLimitAssist
+
+    ButtonType = car.CarState.ButtonEvent.Type
+    with tempfile.TemporaryDirectory() as td:
+      btn_path = Path(td) / "apex_sla_btn"
+      sla_path = Path(td) / "apex_sla"
+      with mock.patch.object(sla_shm, "SLA_BTN_SHM_PATH", btn_path), \
+           mock.patch.object(sla_shm, "SLA_SHM_PATH", sla_path):
+        sla_shm._btn_ring_seq = 0
+        sla_shm._btn_ring_buf.clear()
+        bridge = SlaCruiseBridge()
+        sla = SpeedLimitAssist()
+        # Simulate 5 rapid 100 Hz button press+release pairs between two 20 Hz plannerd ticks
+        for _ in range(5):
+          cs_p = types.SimpleNamespace(buttonEvents=[types.SimpleNamespace(type=ButtonType.accelCruise, pressed=True)])
+          cs_r = types.SimpleNamespace(buttonEvents=[types.SimpleNamespace(type=ButtonType.accelCruise, pressed=False)])
+          bridge.update_v_cruise(cs_p, True, False, 80.0)
+          bridge.update_v_cruise(cs_r, True, False, 80.0)
+        seq, evs = sla_shm.drain_sla_buttons(0)
+        self.assertEqual(len(evs), 10)  # zero lost events!
+
+        # Long press held for 120 frames (1.2 s) must NOT let SLA overwrite v_cruise_kph
+        sla_shm.write_sla_state(
+          state="active", v_cruise_target=20.0, gas_gate=False,
+          speed_limit=20.0, next_limit=0.0, next_distance=0.0, ratio=0.0, req_plus=False, req_minus=False,
+        )
+        bridge._prev_state = "active"
+        cs_hold_start = types.SimpleNamespace(buttonEvents=[types.SimpleNamespace(type=ButtonType.accelCruise, pressed=True)])
+        cs_empty = types.SimpleNamespace(buttonEvents=[])
+        v = bridge.update_v_cruise(cs_hold_start, True, False, 90.0)
+        for _ in range(120):
+          v = bridge.update_v_cruise(cs_empty, True, False, 90.0)
+        self.assertEqual(v, 90.0)  # never snapped back during 1.2s hold!
 
 
 class TestHudAndAlerts(unittest.TestCase):
@@ -333,13 +402,13 @@ class TestHudAndAlerts(unittest.TestCase):
 
   def test_big_model_icon_only_draws_when_big_active(self):
     circles = []
-    tris = []
+    fans = []
     fake_rl = types.SimpleNamespace(
       Color=lambda *a: a,
       Vector2=lambda x, y: (x, y),
       Rectangle=lambda x, y, w, h: types.SimpleNamespace(x=x, y=y, width=w, height=h),
       draw_circle_v=lambda pos, r, col: circles.append((pos, r, col)),
-      draw_triangle=lambda a, b, c, col: tris.append((a, b, c, col)),
+      draw_triangle_fan=lambda pts, cnt, col: fans.append((pts, cnt, col)),
       WHITE=(255, 255, 255, 255),
     )
     fake_app = types.SimpleNamespace(
@@ -357,30 +426,56 @@ class TestHudAndAlerts(unittest.TestCase):
       ov = ApexHudOverlays()
       rect = fake_rl.Rectangle(0, 0, 2160, 1080)  # comma 3X resolution
 
-      # Small model -> icon stays completely hidden
-      sm_small = {"modelV2": types.SimpleNamespace(big=False)}
-      ov._draw_big_model_icon(rect, sm_small)
-      self.assertEqual(len(circles), 0)
-      self.assertEqual(len(tris), 0)
+      class _FakeSM(dict):
+        def __init__(self, big, alive=True, seen=True):
+          super().__init__(modelV2=types.SimpleNamespace(big=big))
+          self.alive = {"modelV2": alive}
+          self.seen = {"modelV2": seen}
 
-      # Big model active -> draws top-right medallion + 4-point spark (all triangles CCW on screen)
-      sm_big = {"modelV2": types.SimpleNamespace(big=True)}
-      ov._draw_big_model_icon(rect, sm_big)
+      # Small model -> icon stays completely hidden
+      ov._draw_big_model_icon(rect, _FakeSM(big=False))
+      self.assertEqual(len(circles), 0)
+      self.assertEqual(len(fans), 0)
+
+      # Stale/dead modelV2 -> icon stays hidden
+      ov._draw_big_model_icon(rect, _FakeSM(big=True, alive=False))
+      self.assertEqual(len(circles), 0)
+      self.assertEqual(len(fans), 0)
+
+      # Big model active -> draws top-right medallion + 4-point spark via draw_triangle_fan (CCW on screen)
+      ov._draw_big_model_icon(rect, _FakeSM(big=True, alive=True))
       self.assertEqual(len(circles), 4)
-      self.assertEqual(len(tris), 4)
-      for (x1, y1), (x2, y2), (x3, y3), _ in tris:
+      self.assertEqual(len(fans), 4)
+      for pts, cnt, _ in fans:
+        self.assertEqual(cnt, 3)
+        (x1, y1), (x2, y2), (x3, y3) = pts
         cross = (x2 - x1) * (y3 - y1) - (y2 - y1) * (x3 - x1)
-        self.assertLess(cross, 0.0, "raylib draw_triangle requires visual CCW winding")
+        self.assertLess(cross, 0.0, "raylib draw_triangle_fan requires visual CCW winding")
 
 
 class TestJetlinkShadowUpgrade(unittest.TestCase):
   def test_adapter_key_storage_without_params_keys_h(self):
     from openpilot.apex.jetlink import adapter as jl
+    from jetlink.openpilot.settings import FileParams, Settings
+    from jetlink.openpilot.interface import Keys
     with tempfile.TemporaryDirectory() as td:
-      with mock.patch.object(jl, "JETLINK_STATE_DIR", Path(td)):
-        jl._write_apex_key("JetlinkMode", "1")
-        self.assertEqual(jl._read_apex_key("JetlinkMode"), "1")
-        self.assertTrue(jl.link_on())
+      jl_dir = Path(td) / "jetlink"
+      real_params = Path(td) / "params"
+      real_params.mkdir()
+      (real_params / "IsOffroad").write_text("1")
+      with mock.patch.object(jl, "JETLINK_STATE_DIR", jl_dir):
+        jl.ensure_jetlink_dir(real_params)
+        keys = Keys(link="JetlinkMode", offroad="IsOffroad", progress="JetlinkProgress",
+                    spec="JetlinkSpec", big_model="JetlinkModel", charge_phone="JetlinkChargePhone")
+        settings = Settings(FileParams(jl_dir), keys)
+        self.assertEqual(settings.mode(), "usb")
+        self.assertTrue(settings.offroad())
+
+        # JSON dict keys must survive storage as real dicts (not Python repr strings)
+        spec = {"sha": "abc123", "engine": "tensorrt"}
+        jl._write_apex_key("JetlinkSpec", spec)
+        self.assertEqual(jl._read_apex_key("JetlinkSpec"), spec)
+
         jl._write_apex_key("JetlinkMode", "0")
         self.assertFalse(jl.link_on())
         jl._remove_apex_key("JetlinkMode")
@@ -466,9 +561,10 @@ class TestWebServerAndDrives(unittest.TestCase):
           server = await asyncio.start_server(webserver._handle_client, "127.0.0.1", 0)
           port = server.sockets[0].getsockname()[1]
 
-          async def req(method: str, path: str, body: bytes = b""):
+          async def req(method: str, path: str, body: bytes = b"", extra_headers: str = ""):
             r, w = await asyncio.open_connection("127.0.0.1", port)
-            hdr = f"{method} {path} HTTP/1.1\r\nHost: localhost\r\nContent-Length: {len(body)}\r\n\r\n"
+            ct = "Content-Type: application/json\r\n" if body else ""
+            hdr = f"{method} {path} HTTP/1.1\r\nHost: localhost\r\n{ct}{extra_headers}Content-Length: {len(body)}\r\n\r\n"
             w.write(hdr.encode() + body)
             await w.drain()
             raw = await r.read()
@@ -496,11 +592,38 @@ class TestWebServerAndDrives(unittest.TestCase):
             self.assertEqual(st, 200)
             self.assertIn(b"qcamera.ts", b)
 
-            st, _ = await req("POST", "/api/drives/2026-12-16--12-00-00/saved", b'{"saved":true}')
+            # Cross-origin POST/WS must be blocked (403)
+            st, _ = await req("POST", "/api/device/reboot", extra_headers="Origin: http://evil.example\r\n")
+            self.assertEqual(st, 403)
+
+            # Onroad (IsOffroad != 1) reboot/flash must be rejected (409)
+            with mock.patch.object(webserver, "_is_offroad", return_value=False):
+              st, _ = await req("POST", "/api/device/reboot")
+              self.assertEqual(st, 409)
+              st, _ = await req("POST", "/api/flash", b'{"branch":"main"}')
+              self.assertEqual(st, 409)
+
+            # Invalid download `what` must be rejected (prevents header injection)
+            st, _ = await req("GET", "/api/drives/2026-12-16--12-00-00/download?what=x%0d%0aSet-Cookie:a")
+            self.assertEqual(st, 400)
+
+            # Missing route save -> 404 (not 500)
+            st, _ = await req("PUT", "/api/drives/2026-01-01--00-00-00/saved", b'{"saved":true}')
+            self.assertEqual(st, 404)
+
+            st, _ = await req("PUT", "/api/drives/2026-12-16--12-00-00/saved", b'{"saved":true}')
             self.assertEqual(st, 200)
             # Saved drive cannot be deleted
             st, _ = await req("DELETE", "/api/drives/2026-12-16--12-00-00")
             self.assertEqual(st, 409)
+            # Unsave then delete returns segments & bytes matching index.html
+            st, _ = await req("PUT", "/api/drives/2026-12-16--12-00-00/saved", b'{"saved":false}')
+            self.assertEqual(st, 200)
+            st, b = await req("DELETE", "/api/drives/2026-12-16--12-00-00")
+            self.assertEqual(st, 200)
+            del_res = json.loads(b)
+            self.assertEqual(del_res["segments"], 1)
+            self.assertGreater(del_res["bytes"], 0)
           finally:
             server.close()
             await server.wait_closed()

@@ -110,9 +110,17 @@ class Controls:
 
     # Check which actuators can be enabled
     standstill = abs(CS.vEgo) <= max(self.CP.minSteerSpeed, 0.3) or CS.standstill
-    # apex: MADS allows lateral independently of longitudinal (CC.enabled)
+    # apex: MADS allows lateral independently of longitudinal (CC.enabled),
+    # gated strictly on live selfdriveState + fresh selfdrived shm + live/valid modelV2
+    sd_alive = bool(self.sm.alive['selfdriveState'])
+    model_ok = bool(self.sm.alive['modelV2'] and self.sm.valid['modelV2'])
     mads = read_mads_state() if apex.MADS_ENABLED else None
-    lat_base = bool(mads.active) if (mads is not None and mads.ts > 0.0) else self.sm['selfdriveState'].active
+    if mads is not None and mads.ts > 0.0 and not mads.feature_enabled:
+      lat_base = bool(self.sm['selfdriveState'].active) and sd_alive and model_ok
+    elif apex.MADS_ENABLED:
+      lat_base = bool(mads is not None and mads.ts > 0.0 and mads.active) and sd_alive and model_ok
+    else:
+      lat_base = bool(self.sm['selfdriveState'].active) and sd_alive and model_ok
     lat_wanted = lat_base and not CS.steerFaultTemporary and not CS.steerFaultPermanent and \
                  (not standstill or self.CP.steerAtStandstill)
     now_mono = time.monotonic()
@@ -127,15 +135,6 @@ class Controls:
     ) if lat_wanted else (self.blinker_pause.reset() or False)
     CC.latActive = bool(lat_wanted and not blinker_paused)
     CC.longActive = CC.enabled and not any(e.overrideLongitudinal for e in self.sm['onroadEvents']) and self.CP.openpilotLongitudinalControl
-    if mads is not None and mads.ts > 0.0:
-      mads_key = (mads.enabled, mads.active, mads.paused, CC.latActive, CC.longActive, blinker_paused)
-      if mads_key != self._mads_last_tuple or (now_mono - self._mads_publish_t) >= 0.05:
-        self._mads_last_tuple = mads_key
-        self._mads_publish_t = now_mono
-        write_mads_state(
-          enabled=mads.enabled, active=mads.active, paused=mads.paused, main_on=mads.main_on,
-          lat_active=CC.latActive, long_active=CC.longActive, blinker_paused=blinker_paused,
-        )
 
     actuators = CC.actuators
     actuators.longControlState = self.LoC.long_control_state
@@ -217,7 +216,7 @@ class Controls:
       yaw_rates = model_v2.orientationRate.z
       if len(yaws) < len(ModelConstants.T_IDXS) or len(yaw_rates) < 1:
         return None
-      c = float(get_curvature_from_plan(yaws, yaw_rates, ModelConstants.T_IDXS, vego, lat_delay + 2 * DT_MDL))
+      c = float(get_curvature_from_plan(yaws, yaw_rates, ModelConstants.T_IDXS, vego, lat_delay + 2.5 * DT_MDL))
       return c if math.isfinite(c) and abs(c) <= MAX_CURVATURE else None
     except Exception:
       return None
