@@ -54,6 +54,7 @@ class MadsController:
 
     self.lat_armed = False         # User wants lateral steering
     self.lat_user_off = False      # User explicitly toggled LKAS/Main OFF
+    self._panda_lat = False        # Panda has latched lateral permission (Main or SET/RES seen)
     self.enabled = False           # MADS lateral enabled (armed & allowed)
     self.active = False            # MADS lateral active (not silently paused)
     self.paused = False
@@ -75,6 +76,7 @@ class MadsController:
     if not self.feature_enabled or self.CP.passive or not initialized:
       self.lat_armed = False
       self.lat_user_off = False
+      self._panda_lat = False
       self.enabled = False
       self.active = False
       self.paused = False
@@ -86,16 +88,18 @@ class MadsController:
     main_on = bool(CS.cruiseState.available)
     prev_armed = self.lat_armed
 
-    # Explicit button toggles: LKAS always toggles lateral; on OP-long, mainCruise also toggles lateral
-    # because TCS13.ACCEnable==0 is a health bit rather than a latched Cruise Main switch.
+    # Explicit button toggles: on OP-long, Panda only latches lateral permission on Main or SET/RES
+    # (never on 0x391 LFA alone), so only let LFA arm Python once Panda has latched (_panda_lat).
     for be in CS.buttonEvents:
       if not be.pressed or not main_on:
         continue
+      if self.op_long and be.type == ButtonType.mainCruise:
+        self._panda_lat = True
       if be.type == ButtonType.lkas or (self.op_long and be.type == ButtonType.mainCruise):
         if self.lat_armed:
           self.lat_armed = False
           self.lat_user_off = True
-        elif not no_entry:
+        elif not no_entry and (not self.op_long or be.type == ButtonType.mainCruise or self._panda_lat):
           self.lat_armed = True
           self.lat_user_off = False
 
@@ -104,12 +108,15 @@ class MadsController:
         # Stock-SCC: rising edge of real SCC11.MainMode_ACC arms lateral
         self.lat_armed = True
         self.lat_user_off = False
+        self._panda_lat = True
       elif selfdrive_enabled and not self._prev_sd_enabled and not self.lat_user_off and not no_entry:
         # Engaging ACC (SET/RES) also arms lateral unless user explicitly toggled it off
         self.lat_armed = True
+        self._panda_lat = True
     else:
       self.lat_armed = False
       self.lat_user_off = False
+      self._panda_lat = False
 
     # Refuse new arming while a NO_ENTRY condition is present
     if no_entry and not prev_armed and self.lat_armed:
@@ -121,6 +128,8 @@ class MadsController:
     # Hard & soft faults immediately disengage AND disarm lateral (never auto-resume when fault clears)
     if hard_blocked or soft_blocked or CS.steerFaultPermanent or CS.steerFaultTemporary or not CS.canValid:
       self.lat_armed = False
+      if hard_blocked or not CS.canValid:
+        self._panda_lat = False
       self.enabled = False
       self.active = False
       self.paused = False

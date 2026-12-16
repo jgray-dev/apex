@@ -33,8 +33,35 @@ def panda_ready() -> bool:
 
 
 def flash_panda() -> None:
-  """Reflash bootstub + app from the ST bootloader. Works from any state the panda can be in."""
+  """Reflash app over SPI (new or legacy tres bootstub), falling back to DFU recovery."""
+  import time
+  from panda.python.legacy_spi import migrate_legacy_tres_firmware
+  from panda.python.constants import FW_PATH
   cloudlog.warning("flashing panda")
+  fn = os.path.join(FW_PATH, "panda_h7.bin.signed")
+  try:
+    if Panda.wait_for_panda(None, timeout=1):
+      with Panda(cli=False) as p:
+        if p.bootstub:
+          p.flash()
+          cloudlog.warning("done flashing panda (direct SPI bootstub)")
+          return
+        p.reset(enter_bootstub=True, reconnect=False)
+      time.sleep(0.5)
+    if Panda.wait_for_panda(None, timeout=1):
+      with Panda(cli=False) as p:
+        p.flash()
+      cloudlog.warning("done flashing panda (direct SPI)")
+      return
+    for _ in range(10):
+      serial = migrate_legacy_tres_firmware(fn)
+      if serial:
+        cloudlog.warning("done flashing panda (legacy SPI)")
+        return
+      time.sleep(0.2)
+  except Exception:
+    cloudlog.exception("pandad.direct_flash_failed_falling_back_to_dfu")
+
   HARDWARE.recover_internal_panda()
   assert Panda.wait_for_dfu(None, timeout=5), "panda didn't enter DFU"
   with PandaDFU(None) as dfu:
