@@ -191,10 +191,12 @@ class UserImmediateDisableAlert(ImmediateDisableAlert):
 
 class EngagementAlert(Alert):
   def __init__(self, audible_alert: log.SelfdriveState.AudibleAlert):
+    # apex: silence engage/disengage chimes when QUIET_ALERTS is enabled (critical/takeover chimes untouched)
+    sound = AudibleAlert.none if apex.QUIET_ALERTS else audible_alert
     super().__init__("", "",
                      AlertStatus.normal, AlertSize.none,
                      Priority.MID, VisualAlert.none,
-                     audible_alert, .2),
+                     sound, .2),
 
 
 class NormalPermanentAlert(Alert):

@@ -573,6 +573,26 @@ async def _handle_client(reader: asyncio.StreamReader, writer: asyncio.StreamWri
       await _send_json(writer, await loop.run_in_executor(_WORKER, _list_branches))
       return
 
+    if path == "/api/models":
+      from openpilot.apex.jetlink import models_ui
+      if method == "GET":
+        refresh = qs.get("refresh", ["0"])[0] == "1"
+        def _get_models():
+          return {
+            "label": models_ui.active_model_label(),
+            "selected": models_ui.selected_big_model(),
+            "models": models_ui.list_big_models(refresh=refresh),
+          }
+        await _send_json(writer, await loop.run_in_executor(_WORKER, _get_models))
+      elif method == "POST":
+        if not _is_offroad():
+          await _send_json(writer, {"ok": False, "error": "Car is onroad; switch models while parked"}, 409)
+          return
+        data = json.loads(body.decode("utf-8") or "{}")
+        res = await loop.run_in_executor(_WORKER, models_ui.select_big_model, str(data.get("name", "")), False)
+        await _send_json(writer, res, 200 if res.get("ok") else 400)
+      return
+
     if path == "/api/flash" and method == "POST":
       data = json.loads(body.decode("utf-8") or "{}")
       code, res = await loop.run_in_executor(_WORKER, _flash_branch, str(data.get("branch", "")))

@@ -1,8 +1,10 @@
+from openpilot.apex.jetlink import models_ui as apex_models
 from openpilot.common.params import Params
 from openpilot.selfdrive.ui.widgets.ssh_key import ssh_key_item
 from openpilot.selfdrive.ui.ui_state import ui_state
 from openpilot.system.ui.widgets import Widget
-from openpilot.system.ui.widgets.list_view import toggle_item
+from openpilot.system.ui.widgets.list_view import button_item, text_item, toggle_item
+from openpilot.system.ui.widgets.option_dialog import MultiOptionDialog
 from openpilot.system.ui.widgets.scroller_tici import Scroller
 from openpilot.system.ui.widgets.confirm_dialog import ConfirmDialog
 from openpilot.system.ui.lib.application import gui_app
@@ -90,7 +92,22 @@ class DeveloperLayout(Widget):
     )
     self._on_enable_ui_debug(self._params.get_bool("ShowDebugInfo"))
 
+    # apex: Active driving model viewer + Jetlink big-model picker
+    self._model_status_item = text_item(
+      lambda: tr("Driving Model"),
+      lambda: apex_models.active_model_label(),
+    )
+    self._model_picker_btn = button_item(
+      lambda: tr("Jetlink Big Model"),
+      lambda: tr("SELECT"),
+      description=lambda: tr("Choose which big driving model Jetlink runs on your phone (small model is built-in Scarab)."),
+      callback=self._on_pick_model,
+      enabled=ui_state.is_offroad,
+    )
+
     self._scroller = Scroller([
+      self._model_status_item,
+      self._model_picker_btn,
       self._adb_toggle,
       self._ssh_toggle,
       self._ssh_keys,
@@ -203,3 +220,20 @@ class DeveloperLayout(Widget):
       self._params.put_bool("AlphaLongitudinalEnabled", False, block=True)
       self._params.put_bool("OnroadCycleRequested", True, block=True)
       self._update_toggles()
+
+  def _on_pick_model(self):
+    models = apex_models.list_big_models(refresh=False)
+    if not models:
+      models = apex_models.list_big_models(refresh=True)
+    options = [apex_models.AUTO_OPTION] + [m["name"] for m in models]
+    sel = apex_models.selected_big_model()
+    current = (sel.get("name") if sel else None) or apex_models.AUTO_OPTION
+    if current not in options:
+      current = apex_models.AUTO_OPTION
+
+    def _on_selected(result: DialogResult):
+      if result == DialogResult.CONFIRM and dlg.selection:
+        apex_models.select_big_model(dlg.selection)
+
+    dlg = MultiOptionDialog(tr("Select Jetlink Big Model"), options, current, callback=_on_selected)
+    gui_app.push_widget(dlg)
