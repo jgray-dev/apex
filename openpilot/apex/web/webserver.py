@@ -44,7 +44,13 @@ _WORKER = concurrent.futures.ThreadPoolExecutor(max_workers=2, thread_name_prefi
 
 def _run_git(args: list[str], timeout: float = 30.0) -> tuple[int, str]:
   try:
-    p = subprocess.run(["git", "-C", str(REPO_DIR), *args], capture_output=True, text=True, timeout=timeout)
+    env = dict(os.environ)
+    env["GIT_TERMINAL_PROMPT"] = "0"
+    p = subprocess.run(
+      ["git", "-C", str(REPO_DIR), *args],
+      capture_output=True, text=True, timeout=timeout,
+      stdin=subprocess.DEVNULL, env=env,
+    )
     return p.returncode, (p.stdout + p.stderr).strip()
   except Exception as e:
     return 1, str(e)
@@ -105,15 +111,28 @@ def _same_origin(headers: dict[str, str]) -> bool:
     return False
 
 
+APEX_REPO_URL = "https://github.com/jgray-dev/apex.git"
+
+
 def _list_branches() -> dict:
-  _run_git(["fetch", "origin", "--prune"], timeout=20.0)
+  # Fast non-blocking ls-remote against jgray-dev/apex (downloads zero objects, ~0.5s on cellular)
+  rc_ls, ls_out = _run_git(["ls-remote", "--heads", APEX_REPO_URL], timeout=10.0)
+  remote_names: list[str] = []
+  if rc_ls == 0:
+    for line in ls_out.splitlines():
+      parts = line.split()
+      if len(parts) >= 2 and parts[1].startswith("refs/heads/"):
+        remote_names.append(parts[1].removeprefix("refs/heads/"))
+
+  # Grab local commit dates/subjects if we have refs cached
+  meta: dict[str, tuple[str, str]] = {}
   rc, out = _run_git([
     "for-each-ref",
     "--sort=-committerdate",
     "--format=%(refname:short)|%(committerdate:iso-strict)|%(subject)",
     "refs/remotes/origin",
-  ], timeout=10.0)
-  branches = []
+    "refs/heads",
+  ], timeout=5.0)
   if rc == 0:
     for line in out.splitlines():
       parts = line.split("|", 2)
@@ -121,13 +140,16 @@ def _list_branches() -> dict:
       if not ref or ref == "origin" or ref.endswith("/HEAD"):
         continue
       name = ref.removeprefix("origin/")
-      if not name or name == "HEAD":
-        continue
-      branches.append({
-        "name": name,
-        "date": parts[1] if len(parts) > 1 else "",
-        "subject": parts[2] if len(parts) > 2 else "",
-      })
+      if name and name != "HEAD" and name not in meta:
+        meta[name] = (parts[1] if len(parts) > 1 else "", parts[2] if len(parts) > 2 else "")
+
+  names = remote_names if remote_names else list(meta.keys())
+  # Sort with main first, then by known date descending
+  names = sorted(set(names), key=lambda n: (0 if n == "main" else 1, meta.get(n, ("", ""))[0]), reverse=False)
+  branches = [
+    {"name": n, "date": meta.get(n, ("", ""))[0], "subject": meta.get(n, ("", ""))[1]}
+    for n in names
+  ]
   _, cur = _run_git(["rev-parse", "--abbrev-ref", "HEAD"], timeout=5.0)
   return {"current": cur or "main", "branches": branches}
 
@@ -137,7 +159,8 @@ def _flash_branch(branch: str) -> tuple[int, dict]:
     return 409, {"ok": False, "error": "Car is onroad; park and turn ignition off before flashing"}
   if not branch or not BRANCH_RE.fullmatch(branch) or ".." in branch or branch.startswith("-"):
     return 400, {"ok": False, "error": "Invalid branch name"}
-  rc, out = _run_git(["fetch", "origin", branch], timeout=60.0)
+  _run_git(["remote", "set-url", "origin", APEX_REPO_URL], timeout=5.0)
+  rc, out = _run_git(["fetch", "--depth=1", "origin", branch], timeout=60.0)
   if rc != 0:
     return 500, {"ok": False, "error": f"git fetch failed: {out}"}
   rc_pre, pre_out = _run_git(["ls-tree", "--name-only", f"origin/{branch}", "prebuilt"], timeout=10.0)
