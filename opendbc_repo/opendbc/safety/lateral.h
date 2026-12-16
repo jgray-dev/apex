@@ -72,7 +72,7 @@ static bool rt_torque_rate_limit_check(int val, int val_last, const int MAX_RT_D
 // apex: MADS allows steering torque independently of ACC controls_allowed when authorized
 static bool is_lateral_controls_allowed(void) {
   return safety.controls_allowed ||
-         (((safety_setup.alternative_experience & ALT_EXP_MADS) != 0) && safety.lateral_controls_allowed);
+         (((safety_setup.alternative_experience & ALT_EXP_MADS) != 0) && safety.lat_allowed);
 }
 
 // Safety checks for torque-based steering commands

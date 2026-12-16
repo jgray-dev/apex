@@ -40,7 +40,7 @@ hooks=(
   "openpilot/selfdrive/controls/lib/latcontrol_torque.py:_eps_governor"
   "openpilot/selfdrive/controls/lib/longitudinal_mpc_lib/long_mpc.py:ENFORCE_FOLLOW"
   "openpilot/selfdrive/controls/lib/longitudinal_planner.py:_apex_sla"
-  "openpilot/selfdrive/controls/plannerd.py:observe_buttons"
+  "openpilot/selfdrive/controls/plannerd.py:observe_button_ring"
   "openpilot/selfdrive/modeld/modeld.py:jetlink_model"
   "openpilot/system/hardware/hardwared.py:shutdown_step"
   "openpilot/system/manager/process_config.py:apex_web"

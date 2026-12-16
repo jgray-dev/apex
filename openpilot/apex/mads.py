@@ -78,6 +78,7 @@ class MadsController:
       self.enabled = False
       self.active = False
       self.paused = False
+      self._prev_main = bool(CS.cruiseState.available)
       self._prev_sd_enabled = bool(selfdrive_enabled)
       self._publish(CS.cruiseState.available, selfdrive_enabled)
       return False, False, False

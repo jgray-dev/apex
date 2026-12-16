@@ -22,22 +22,35 @@ _JSON_KEYS = frozenset({"JetlinkProgress", "JetlinkSpec", "JetlinkModel"})
 
 
 def ensure_jetlink_dir(real_params_dir: Path | None = None) -> Path:
-  """Materialize Jetlink default keys & symlink IsOffroad into JETLINK_STATE_DIR
-  so jetlink's FileParams/Settings reads live IsOffroad and Apex keys with zero params_keys.h edits."""
+  """Sync Jetlink config keys & symlink IsOffroad into JETLINK_STATE_DIR.
+
+  Respects both direct writes to JetlinkMode/JetlinkChargePhone AND later edits to
+  /data/apex/config.json (syncing from config.json when missing or when config.json is newer).
+  """
+  from openpilot.apex import CONFIG_PATH
   JETLINK_STATE_DIR.mkdir(parents=True, exist_ok=True)
   cfg = load_config()
-  mode_path = JETLINK_STATE_DIR / "JetlinkMode"
-  if not mode_path.exists():
-    val = _MODE_MAP.get(str(cfg.get("jetlink_mode", "usb")).lower(), "1")
-    tmp = mode_path.with_suffix(".tmp")
-    tmp.write_text(val, encoding="utf-8")
-    os.replace(tmp, mode_path)
-  chg_path = JETLINK_STATE_DIR / "JetlinkChargePhone"
-  if not chg_path.exists():
-    val = "1" if cfg.get("jetlink_charge_phone", False) else "0"
-    tmp = chg_path.with_suffix(".tmp")
-    tmp.write_text(val, encoding="utf-8")
-    os.replace(tmp, chg_path)
+  try:
+    cfg_mtime = CONFIG_PATH.stat().st_mtime_ns
+  except OSError:
+    cfg_mtime = 0
+
+  for fname, want in (
+    ("JetlinkMode", _MODE_MAP.get(str(cfg.get("jetlink_mode", "usb")).lower(), "1")),
+    ("JetlinkChargePhone", "1" if cfg.get("jetlink_charge_phone", False) else "0"),
+  ):
+    fpath = JETLINK_STATE_DIR / fname
+    try:
+      st = fpath.stat()
+      cur = fpath.read_text(encoding="utf-8").strip()
+      need_write = (cfg_mtime > st.st_mtime_ns) and (cur != want)
+    except OSError:
+      need_write = True
+    if need_write:
+      tmp = fpath.with_suffix(".tmp")
+      tmp.write_text(want, encoding="utf-8")
+      os.replace(tmp, fpath)
+
   if real_params_dir is not None:
     offroad_link = JETLINK_STATE_DIR / "IsOffroad"
     target = real_params_dir / "IsOffroad"
@@ -54,6 +67,14 @@ def ensure_jetlink_dir(real_params_dir: Path | None = None) -> Path:
 
 
 def _read_apex_key(key: str):
+  if key == "JetlinkMode":
+    cfg = load_config()
+    if "jetlink_mode" in cfg and not (JETLINK_STATE_DIR / ".override_mode").exists():
+      want = _MODE_MAP.get(str(cfg.get("jetlink_mode", "usb")).lower(), "1")
+      # Keep file in sync if present & config changed
+      path = JETLINK_STATE_DIR / key
+      if not path.exists():
+        return want
   path = JETLINK_STATE_DIR / key
   try:
     text = path.read_text(encoding="utf-8")
@@ -104,7 +125,11 @@ def supported_device(device_type=None) -> bool:
 
 
 def link_on() -> bool:
-  """Fast stdlib check of whether Jetlink is enabled (never imports jetlink)."""
+  """Fast stdlib check of whether Jetlink is enabled (respects live config.json changes)."""
+  try:
+    ensure_jetlink_dir()
+  except OSError:
+    pass
   val = _read_apex_key("JetlinkMode")
   return (val or "").strip() in ("1", "2")
 

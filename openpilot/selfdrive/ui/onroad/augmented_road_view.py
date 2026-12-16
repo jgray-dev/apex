@@ -3,7 +3,6 @@ import numpy as np
 import raylib_nb as rl
 from openpilot import apex
 from openpilot.apex.hud import ApexHudOverlays, EdgeGlow, FollowLine
-from openpilot.apex.mads import read_mads_state
 from openpilot.cereal import log
 from openpilot.cereal.visionipc import VisionStreamType
 from openpilot.selfdrive.ui import UI_BORDER_SIZE

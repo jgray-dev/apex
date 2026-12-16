@@ -182,8 +182,8 @@ static bool rx_msg_safety_check(const CANPacket_t *msg,
   bool valid = is_msg_valid(index);
   if (!valid) {
     exit_controls();
-    safety.lateral_controls_allowed = false;  // apex: fail closed on invalid RX
-    safety.acc_main_on = false;               // apex: require fresh driver press after fault
+    safety.lat_allowed = false;  // apex: fail closed on invalid RX
+    safety.acc_main_on = false;  // apex: require fresh driver press after fault
   }
   return valid;
 }
@@ -286,8 +286,8 @@ static void tick_copy(void) {
     if (status->lagging || !is_msg_valid(i)) {
       rx_checks_invalid = true;
       exit_controls();
-      safety.lateral_controls_allowed = false;  // apex: fail closed on lagging/invalid RX
-      safety.acc_main_on = false;               // apex: require fresh driver press after fault
+      safety.lat_allowed = false;  // apex: fail closed on lagging/invalid RX
+      safety.acc_main_on = false;  // apex: require fresh driver press after fault
     }
   }
 
@@ -308,8 +308,8 @@ static void heartbeat_check_copy(void) {
 
 static void relay_malfunction_set(void) {
   safety.relay_malfunction = true;
-  safety.lateral_controls_allowed = false;  // apex: fail closed on relay malfunction
-  safety.acc_main_on = false;               // apex: require fresh driver press after fault
+  safety.lat_allowed = false;  // apex: fail closed on relay malfunction
+  safety.acc_main_on = false;  // apex: require fresh driver press after fault
 }
 
 // exit controls on rising edge of a press, or on any press when while_held

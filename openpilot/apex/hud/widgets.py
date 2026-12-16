@@ -176,13 +176,14 @@ class ApexHudOverlays:
     """Minimal top-right big-model icon (comma 3X 2160x1080): hidden on small model,
     crisp 4-point cyan-mint spark medallion when a big model is actively driving."""
     try:
+      model_alive = False
       big_active = False
       try:
         model_alive = bool(sm.alive["modelV2"] and sm.seen["modelV2"]) if hasattr(sm, "alive") and hasattr(sm, "seen") else True
         big_active = model_alive and bool(getattr(sm["modelV2"], "big", False))
       except Exception:
         big_active = False
-      if not big_active:
+      if not big_active and model_alive:
         st = self._jetlink_feed.snapshot()
         big_active = st.state == "active"
       if not big_active:

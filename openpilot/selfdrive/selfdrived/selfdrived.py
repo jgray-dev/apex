@@ -18,6 +18,7 @@ from openpilot.common.gps import get_gps_location_service
 
 from openpilot import apex
 from openpilot.apex.jetlink import adapter as jetlink_adapter
+from openpilot.apex.jetlink.upgrade import is_shadow_settling
 from openpilot.apex.mads import MadsController
 from openpilot.selfdrive.car.car_events import CarEvents
 from openpilot.selfdrive.locationd.helpers import PoseCalibrator, Pose
@@ -405,7 +406,7 @@ class SelfdriveD:
     has_disable_events = self.events.contains(ET.NO_ENTRY) and (self.events.contains(ET.SOFT_DISABLE) or self.events.contains(ET.IMMEDIATE_DISABLE))
     no_system_errors = (not has_disable_events) or (len(self.events) == num_events)
     warmup_sec = 5.
-    jetlink_settling = bool(self.jetlink_swaps is not None and self.jetlink_swaps.settling)
+    jetlink_settling = bool(self.jetlink_swaps is not None and self.jetlink_swaps.settling) or is_shadow_settling()
     big_model_settling = self.big_model_loading or time.monotonic() < self.big_model_ready_t + warmup_sec or jetlink_settling
     if not self.sm.all_checks() and no_system_errors and not big_model_settling:  # the load holds modelV2 and friends back on purpose
       if not self.sm.all_alive():
@@ -537,7 +538,7 @@ class SelfdriveD:
 
     return CS
 
-  def update_alerts(self, CS):
+  def update_alerts(self, CS, mads_was_enabled: bool = False):
     clear_event_types = set()
     if ET.WARNING not in self.state_machine.current_alert_types:
       clear_event_types.add(ET.WARNING)
@@ -546,7 +547,7 @@ class SelfdriveD:
 
     pers = LONGITUDINAL_PERSONALITY_MAP[self.personality]
     alert_types = set(self.state_machine.current_alert_types)
-    if self.mads.enabled and not self.enabled:  # apex: show steering/system alerts during lateral-only MADS
+    if (self.mads.enabled or mads_was_enabled) and not self.enabled:  # apex: show alerts when MADS is active or just fault-disarmed
       alert_types.update({ET.WARNING, ET.SOFT_DISABLE, ET.IMMEDIATE_DISABLE})
       clear_event_types.discard(ET.WARNING)
     alerts = self.events.create_alerts(list(alert_types), [self.CP, CS, self.sm, self.is_metric,
@@ -588,23 +589,28 @@ class SelfdriveD:
     self.update_events(CS)
     if not self.CP.passive and self.initialized:
       self.enabled, self.active = self.state_machine.update(self.events)
-    # apex: update independent MADS lateral state (disengages & disarms on ANY system fault)
-    _MADS_IMMEDIATE_EXEMPT = {EventName.speedTooLow, EventName.cruiseDisabled}
-    _MADS_SOFT_EXEMPT = {EventName.speedTooLow}
+    # apex: update independent MADS lateral state (disengages & disarms on system faults;
+    # wrongGear/reverseGear/doorOpen silently pause in MadsController; soft faults align with StateMachine when ACC is on)
+    _MADS_IMMEDIATE_EXEMPT = {EventName.speedTooLow, EventName.cruiseDisabled, EventName.reverseGear}
+    _MADS_SOFT_EXEMPT = {EventName.speedTooLow, EventName.wrongGear, EventName.doorOpen, EventName.reverseGear}
+    mads_was_enabled = self.mads.enabled
     mads_hard_blocked = any(
       ET.IMMEDIATE_DISABLE in EVENTS.get(e, {}) and e not in _MADS_IMMEDIATE_EXEMPT
       for e in self.events.names
     )
-    mads_soft_blocked = any(
+    has_soft_fault = any(
       ET.SOFT_DISABLE in EVENTS.get(e, {}) and e not in _MADS_SOFT_EXEMPT
       for e in self.events.names
     )
+    # When ACC is enabled, let StateMachine's soft-disable timer govern both axes together so a 1-frame
+    # transient soft fault never leaves ACC on with steering silently off; in lateral-only, disarm immediately.
+    mads_soft_blocked = has_soft_fault and (not self.enabled or self.state_machine.state == State.disabled)
     mads_no_entry = self.events.contains(ET.NO_ENTRY)
     self.mads.update(
       CS, self.enabled, self.active, self.initialized,
       hard_blocked=mads_hard_blocked, soft_blocked=mads_soft_blocked, no_entry=mads_no_entry,
     )
-    self.update_alerts(CS)
+    self.update_alerts(CS, mads_was_enabled=mads_was_enabled)
 
     self.publish_selfdriveState(CS)
 

@@ -148,6 +148,8 @@ def _flash_branch(branch: str) -> tuple[int, dict]:
     return 500, {"ok": False, "error": f"git checkout failed: {out}"}
   _run_git(["reset", "--hard", f"origin/{branch}"], timeout=30.0)
   # Wipe safe_staging so updater never reverts on reboot
+  if not _is_offroad():
+    return 409, {"ok": False, "error": "Car went onroad during fetch; refusing to reboot"}
   try:
     if os.path.isdir("/data/safe_staging"):
       shutil.rmtree("/data/safe_staging", ignore_errors=True)
@@ -357,10 +359,49 @@ async def _handle_terminal_ws(reader: asyncio.StreamReader, writer: asyncio.Stre
     env.pop("VIRTUAL_ENV", None)
     os.execvpe("/bin/bash", ["/bin/bash", "--login"], env)
 
+  os.set_blocking(fd, False)
   loop = asyncio.get_running_loop()
   out_q: asyncio.Queue[bytes | None] = asyncio.Queue()
+  in_buf = bytearray()
+  writer_registered = False
   pty_closed = asyncio.Event()
   reader_registered = True
+
+  def _stop_pty_writer() -> None:
+    nonlocal writer_registered
+    if writer_registered:
+      writer_registered = False
+      try:
+        loop.remove_writer(fd)
+      except Exception:
+        pass
+
+  def _flush_pty_input() -> None:
+    nonlocal writer_registered
+    while in_buf:
+      try:
+        n = os.write(fd, in_buf)
+        if n <= 0:
+          break
+        del in_buf[:n]
+      except BlockingIOError:
+        break
+      except OSError:
+        in_buf.clear()
+        _stop_pty_writer()
+        return
+    if not in_buf:
+      _stop_pty_writer()
+
+  def _enqueue_pty_input(chunk: bytes) -> None:
+    nonlocal writer_registered
+    if not chunk:
+      return
+    in_buf.extend(chunk)
+    _flush_pty_input()
+    if in_buf and not writer_registered:
+      writer_registered = True
+      loop.add_writer(fd, _flush_pty_input)
 
   def _stop_pty_reader() -> None:
     nonlocal reader_registered
@@ -379,6 +420,8 @@ async def _handle_terminal_ws(reader: asyncio.StreamReader, writer: asyncio.Stre
         out_q.put_nowait(data)
       else:
         _stop_pty_reader()
+    except BlockingIOError:
+      return
     except OSError:
       _stop_pty_reader()
 
@@ -415,6 +458,11 @@ async def _handle_terminal_ws(reader: asyncio.StreamReader, writer: asyncio.Stre
         break
       opcode, data = frame
       if opcode == 8:  # close
+        try:
+          writer.write(_ws_frame(b"", opcode=8))
+          await writer.drain()
+        except Exception:
+          pass
         break
       if opcode == 9:  # ping -> pong
         writer.write(_ws_frame(data, opcode=10))
@@ -432,9 +480,10 @@ async def _handle_terminal_ws(reader: asyncio.StreamReader, writer: asyncio.Stre
               continue
           except Exception:
             pass
-        _write_all(fd, data)
+        _enqueue_pty_input(data)
   finally:
     _stop_pty_reader()
+    _stop_pty_writer()
     pump.cancel()
     try:
       os.close(fd)
@@ -510,6 +559,9 @@ async def _handle_client(reader: asyncio.StreamReader, writer: asyncio.StreamWri
       if method == "GET":
         await _send_json(writer, load_config())
       elif method == "POST":
+        if not _is_offroad():
+          await _send_json(writer, {"ok": False, "error": "Car is onroad; change config while parked"}, 409)
+          return
         updates = json.loads(body.decode("utf-8") or "{}")
         if not isinstance(updates, dict):
           await _send_json(writer, {"error": "expected object"}, 400)

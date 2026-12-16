@@ -90,7 +90,7 @@ case "${1:-}" in
     ;;
   finish)
     for _ in $(seq "${TRIES:-60}"); do
-      [[ "$(have_agnos 2>/dev/null)" == "$want_agnos" ]] && run "pgrep -f manager.py >/dev/null && curl -sf http://127.0.0.1:8888/api/version >/dev/null" 2>/dev/null && { ready=1; break; }
+      [[ "$(have_agnos 2>/dev/null)" == "$want_agnos" ]] && run "pgrep -f '[m]anager.py' >/dev/null && curl -sf http://127.0.0.1:8888/api/version >/dev/null" 2>/dev/null && { ready=1; break; }
       sleep "${WAIT:-5}"
     done
     [[ "${ready:-0}" == 1 ]] || die "boot has not finished (AGNOS: $(have_agnos 2>/dev/null || echo unreachable))"
@@ -132,5 +132,5 @@ REMOTE
     if [[ "$old" != "$now" ]]; then run "sudo abctl --set_active $num"; fi
     echo ">> rolled back. Reboot: ssh $DEVICE sudo reboot"
     ;;
-  *) sed -n 2,14p "$0"; exit 2 ;;
+  *) sed -n 2,14p "$SELF"; exit 2 ;;
 esac

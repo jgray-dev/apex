@@ -121,6 +121,7 @@ class SpeedLimitAssist:
     self._driver_adjust = False
     self._driver_displaced = False
     self._hold_deadline = {"plus": 0.0, "minus": 0.0}
+    self._held_buttons: dict[int, float] = {}
     self._btn_ring_seq = 0
 
   def refresh_config(self, force: bool = False) -> None:
@@ -179,6 +180,10 @@ class SpeedLimitAssist:
         pressed = bool(b.pressed)
       if btype in CRUISE_BUTTONS_PLUS or btype in CRUISE_BUTTONS_MINUS:
         self._button_frames = BUTTON_INTENT_FRAMES
+        if pressed:
+          self._held_buttons[int(btype)] = now
+        else:
+          self._held_buttons.pop(int(btype), None)
       if pressed:
         continue
       if btype in CRUISE_BUTTONS_PLUS:
@@ -193,7 +198,11 @@ class SpeedLimitAssist:
       self.observe_buttons(evs)
 
   def _button_event_recent(self) -> bool:
-    return self._button_frames > 0
+    now = time.monotonic()
+    # Expire stale holds (>5 s) in case a release frame was dropped
+    if self._held_buttons:
+      self._held_buttons = {k: t for k, t in self._held_buttons.items() if now - t < 5.0}
+    return self._button_frames > 0 or bool(self._held_buttons)
 
   def _consume_release(self, kind: str) -> bool:
     now = time.monotonic()
@@ -257,6 +266,7 @@ class SpeedLimitAssist:
       if not self.long_enabled or not self.enabled:
         self.state = "disabled"
         self._ratio = 0.0
+        self._held_buttons.clear()
         self._clear_releases()
       elif self.state in ACTIVE_STATES:
         if self.v_cruise_cluster_changed and self._button_event_recent():
@@ -477,7 +487,7 @@ class SlaCruiseBridge:
   def __init__(self):
     self._prev_state = "disabled"
     self._ramp_hold_frames = 0
-    self._held_buttons: set[int] = set()
+    self._held_buttons: dict[int, float] = {}
     self._snap = read_sla_state()
 
   def pre_active_confirm(self, button_type, long_press: bool = False) -> bool:
@@ -496,6 +506,10 @@ class SlaCruiseBridge:
     snap = read_sla_state()
     self._snap = snap
     sla_active = snap.valid and snap.state in ACTIVE_STATES and self._prev_state in ACTIVE_STATES
+    now = time.monotonic()
+
+    if not enabled or not getattr(getattr(CS, "cruiseState", None), "available", True):
+      self._held_buttons.clear()
 
     if CS.buttonEvents:
       push_sla_buttons(CS.buttonEvents)
@@ -506,10 +520,14 @@ class SlaCruiseBridge:
         except (TypeError, ValueError):
           continue
         if b.pressed:
-          self._held_buttons.add(bi)
+          self._held_buttons[bi] = now
         else:
-          self._held_buttons.discard(bi)
+          self._held_buttons.pop(bi, None)
       self._ramp_hold_frames = 60  # ~0.6 s grace after last button edge
+
+    # Expire stuck holds (>5 s) in case a release event was dropped
+    if self._held_buttons:
+      self._held_buttons = {k: t for k, t in self._held_buttons.items() if now - t < 5.0}
 
     # Keep hold active for entire duration of a long press so SLA never snaps speed back
     if self._held_buttons:

@@ -279,7 +279,7 @@ typedef struct {
 typedef struct {
   // This can be set by the safety hooks
   bool controls_allowed;
-  bool lateral_controls_allowed;  // apex: MADS independent lateral permission
+  bool lat_allowed;  // apex: MADS independent lateral permission
   bool relay_malfunction;
   bool gas_pressed;
   bool gas_pressed_prev;

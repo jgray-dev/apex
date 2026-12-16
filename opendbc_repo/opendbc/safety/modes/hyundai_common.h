@@ -61,9 +61,10 @@ static void hyundai_common_cruise_buttons_check(const uint8_t cruise_button, con
   }
 
   if (safety_setup.hyundai_longitudinal) {
-    // apex: OP-long MADS requires an explicit Main or SET/RES button press (never auto-arms on boot)
+    // apex: OP-long MADS requires an explicit Main or SET/RES press to latch lateral permission ON
+    // (never toggles out of sync with Python MadsController; faults still clear both flags)
     if (main_button && !safety.hyundai_main_button_prev) {
-      safety.acc_main_on = !safety.acc_main_on;
+      safety.acc_main_on = true;
     }
     safety.hyundai_main_button_prev = main_button;
 
@@ -80,8 +81,8 @@ static void hyundai_common_cruise_buttons_check(const uint8_t cruise_button, con
       exit_controls();
     }
 
-    safety.lateral_controls_allowed = ((safety_setup.alternative_experience & ALT_EXP_MADS) != 0) &&
-                                      safety.acc_main_on && !safety.safety_rx_checks_invalid && !safety.relay_malfunction;
+    safety.lat_allowed = ((safety_setup.alternative_experience & ALT_EXP_MADS) != 0) &&
+                         safety.acc_main_on && !safety.safety_rx_checks_invalid && !safety.relay_malfunction;
 
     safety.cruise_button_prev = cruise_button;
   }

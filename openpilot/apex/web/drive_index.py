@@ -568,11 +568,17 @@ def segment_timeline(seg_dir: str, rebuild: bool = False) -> dict | None:
   data = extract_timeline(seg_dir)
   if data is None:
     return None
+  # Don't permanently cache a partial timeline while loggerd still holds a .lock on this segment
+  if drive_retention.is_locked(seg_dir):
+    return data
   try:
+    orig_st = os.stat(seg_dir)
     tmp = cache + ".tmp"
     with open(tmp, "w") as f:
       json.dump(data, f, separators=(",", ":"))
     os.replace(tmp, cache)
+    # Restore segment directory mtime so viewing a drive never re-dates it or resets 7-day retention
+    os.utime(seg_dir, ns=(orig_st.st_atime_ns, orig_st.st_mtime_ns))
   except OSError:
     pass
   return data

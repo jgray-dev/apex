@@ -12,16 +12,37 @@ from __future__ import annotations
 
 import math
 import os
+from pathlib import Path
 import time
 
 SHADOW_FRAMES = 40            # 2 s at 20 Hz: history warm and proven
 TEST_FLAG = "/dev/shm/apex-test-upgrade"
+SETTLE_SHM_PATH = Path("/dev/shm/apex_jetlink_settle")
+SETTLE_WINDOW_S = 1.5         # hold locationdTemporaryError / commIssue during shadow start, swap, or abandon
 STRAIGHT_DEG = 10.0
 MIN_SPEED = 5.0               # m/s; below this only standstill counts as calm
 HARD_BRAKE = -1.5             # m/s^2
 
 _sm = None
 _cache = (0.0, False)
+
+
+def mark_shadow_settling() -> None:
+  try:
+    tmp = Path(f"{SETTLE_SHM_PATH}.{os.getpid()}.tmp")
+    tmp.write_text(f"{time.monotonic():.6f}", encoding="utf-8")
+    os.replace(tmp, SETTLE_SHM_PATH)
+  except OSError:
+    pass
+
+
+def is_shadow_settling(window_s: float = SETTLE_WINDOW_S) -> bool:
+  try:
+    ts = float(SETTLE_SHM_PATH.read_text(encoding="utf-8").strip())
+    age = time.monotonic() - ts
+    return -0.5 < age < window_s
+  except (OSError, ValueError):
+    return False
 
 
 def test_mode() -> bool:
@@ -102,12 +123,14 @@ def install() -> None:
         self._back_off()
         return
       self._shadow, self._shadow_frames = big, 0
+      mark_shadow_settling()
       self._log.warning("apex/jetlink: big model warming up in shadow while engaged")
 
     def _abandon(self, why, detail):
       big, self._shadow = self._shadow, None
       self._lags += 1
       self._handed_over()  # forgive dropped frames during abandoned shadow warmup
+      mark_shadow_settling()
       with self._lock:
         self._retired = (big, why)
       self._back_off()
@@ -147,6 +170,7 @@ def install() -> None:
         self._joined_at = time.monotonic()
         self._handovers += 1
         self._active = big
+        mark_shadow_settling()
         self._log.warning("apex/jetlink: big model took over silently after %d shadow frames", self._shadow_frames)
       return result
 

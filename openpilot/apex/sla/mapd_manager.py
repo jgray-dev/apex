@@ -150,7 +150,7 @@ def main() -> None:
         _write_mem("LastGPSPosition", json.dumps(pos))
 
         mapd_alive = proc is not None and proc.poll() is None
-        limit_path = MEM_PARAMS / "MapSpeedLimit"
+        limit_path = MEM_PARAMS_DIR / "MapSpeedLimit"
         limit_fresh = False
         try:
           limit_fresh = mapd_alive and (time.time() - limit_path.stat().st_mtime) <= 15.0

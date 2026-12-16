@@ -151,8 +151,8 @@ static void hyundai_rx_hook(const CANPacket_t *msg) {
       // keep latched state (prevents auto-resume after fault without re-toggling Main)
     }
     safety.hyundai_main_on_prev = main_on;
-    safety.lateral_controls_allowed = ((safety_setup.alternative_experience & ALT_EXP_MADS) != 0) &&
-                                      safety.acc_main_on && !safety.safety_rx_checks_invalid && !safety.relay_malfunction;
+    safety.lat_allowed = ((safety_setup.alternative_experience & ALT_EXP_MADS) != 0) &&
+                         safety.acc_main_on && !safety.safety_rx_checks_invalid && !safety.relay_malfunction;
   }
 
   if (msg_matches(msg, 0x251U, 0U)) {
@@ -197,7 +197,7 @@ static void hyundai_rx_hook(const CANPacket_t *msg) {
       bool acc_ok = ((msg->data[5] >> 3U) & 0x3U) == 0U;
       if (!acc_ok) {
         safety.acc_main_on = false;
-        safety.lateral_controls_allowed = false;
+        safety.lat_allowed = false;
       }
     }
   }
