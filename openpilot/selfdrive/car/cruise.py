@@ -2,6 +2,7 @@ import math
 import numpy as np
 
 from opendbc.car.structs import car
+from openpilot import apex
 from openpilot.common.constants import CV
 
 
@@ -13,6 +14,8 @@ V_CRUISE_MAX = 145
 V_CRUISE_UNSET = 255
 V_CRUISE_INITIAL = 40
 IMPERIAL_INCREMENT = round(CV.MPH_TO_KPH, 1)  # round here to avoid rounding errors incrementing set speed
+ENGAGEMENT_OFFSET_KPH = 2.0 * CV.MPH_TO_KPH  # apex: +2 mph on fresh SET engagement
+ENABLE_BUTTON_MAX_FRAMES = 100               # apex: retain recent enable button across async response
 
 ButtonEvent = car.CarState.ButtonEvent
 ButtonType = car.CarState.ButtonEvent.Type
@@ -35,6 +38,10 @@ class VCruiseHelper:
     self.v_cruise_kph_last = 0
     self.button_timers = {ButtonType.decelCruise: 0, ButtonType.accelCruise: 0}
     self.button_change_states = {btn: {"standstill": False, "enabled": False} for btn in self.button_timers}
+    self._enable_button = None  # apex: retained enable intent (RES vs SET)
+    self._enable_button_age = 0
+    self._sla_pre_active_confirm = None  # apex: optional SLA arrow-confirm hook
+    self._sla_update_cruise = None       # apex: optional SLA non-PCM set-speed ramp hook
 
   @property
   def v_cruise_initialized(self):
@@ -42,11 +49,24 @@ class VCruiseHelper:
 
   def update_v_cruise(self, CS, enabled, is_metric):
     self.v_cruise_kph_last = self.v_cruise_kph
+    # apex: retain recent disabled-state SET/RES release intent across async selfdrived response
+    self._enable_button_age = min(self._enable_button_age + 1, ENABLE_BUTTON_MAX_FRAMES + 1)
+    if self._enable_button_age > ENABLE_BUTTON_MAX_FRAMES or not CS.cruiseState.available:
+      self._enable_button = None
+    for button in CS.buttonEvents:
+      if button.type in (ButtonType.cancel, ButtonType.mainCruise):
+        self._enable_button = None
+      elif (not enabled and CS.cruiseState.available and not button.pressed and
+            button.type in (ButtonType.accelCruise, ButtonType.resumeCruise, ButtonType.decelCruise, ButtonType.setCruise)):
+        self._enable_button = button.type.raw
+        self._enable_button_age = 0
 
     if CS.cruiseState.available:
       if not self.CP.pcmCruise:
         # if stock cruise is completely disabled, then we can use our own set speed logic
         self._update_v_cruise_non_pcm(CS, enabled, is_metric)
+        if self._sla_update_cruise is not None:  # apex: Funnypilot SLA predictive set-speed ramp
+          self.v_cruise_kph = self._sla_update_cruise(CS, enabled, is_metric, self.v_cruise_kph)
         self.v_cruise_cluster_kph = self.v_cruise_kph
         self.update_button_timers(CS, enabled)
       else:
@@ -98,6 +118,11 @@ class VCruiseHelper:
     if not self.button_change_states[button_type]["enabled"]:
       return
 
+    # apex: while SLA activation arrow is showing, pressing in arrow's direction confirms SLA
+    # and adopts current set speed unchanged without stepping it here.
+    if self._sla_pre_active_confirm is not None and self._sla_pre_active_confirm(button_type, long_press):
+      return
+
     v_cruise_delta = v_cruise_delta * (5 if long_press else 1)
     if long_press and self.v_cruise_kph % v_cruise_delta != 0:  # partial interval
       self.v_cruise_kph = CRUISE_NEAREST_FUNC[button_type](self.v_cruise_kph / v_cruise_delta) * v_cruise_delta
@@ -123,13 +148,21 @@ class VCruiseHelper:
         self.button_change_states[b.type.raw] = {"standstill": CS.cruiseState.standstill, "enabled": enabled}
 
   def initialize_v_cruise(self, CS, initial_speed: int) -> None:
+    intent = self._enable_button
+    self._enable_button = None
     # initializing is handled by the PCM
     if self.CP.pcmCruise:
       return
 
-    if any(b.type in (ButtonType.accelCruise, ButtonType.resumeCruise) for b in CS.buttonEvents) and self.v_cruise_initialized:
+    buttons = [b.type.raw for b in CS.buttonEvents if b.type in
+               (ButtonType.accelCruise, ButtonType.resumeCruise, ButtonType.decelCruise, ButtonType.setCruise)]
+    if buttons:
+      intent = buttons[-1]
+    if intent in (ButtonType.accelCruise, ButtonType.resumeCruise) and self.v_cruise_initialized:
       self.v_cruise_kph = self.v_cruise_kph_last
     else:
-      self.v_cruise_kph = int(round(np.clip(max(CS.vEgo * CV.MS_TO_KPH, initial_speed), V_CRUISE_INITIAL, V_CRUISE_MAX)))
+      offset = ENGAGEMENT_OFFSET_KPH if apex.FRESH_SET_PLUS_2MPH else 0.0
+      self.v_cruise_kph = float(np.clip(round(max(CS.vEgo * CV.MS_TO_KPH, initial_speed)) + offset,
+                                        V_CRUISE_MIN, V_CRUISE_MAX))
 
     self.v_cruise_cluster_kph = self.v_cruise_kph

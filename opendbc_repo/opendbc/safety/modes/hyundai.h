@@ -55,7 +55,8 @@ static const LongitudinalLimits HYUNDAI_LONG_LIMITS = {
   {.msg = {{0x394, 0, 8, 100U, .ignore_checksum = true, .ignore_counter = true, .ignore_quality_flag = true}, { 0 }, { 0 }}},           \
 
 #define HYUNDAI_SCC12_ADDR_CHECK(scc_bus)                                                                            \
-  {.msg = {{0x421, (scc_bus), 8, 50U, .max_counter = 15U, .ignore_quality_flag = true}, { 0 }, { 0 }}}, \
+  {.msg = {{0x421, (scc_bus), 8, 50U, .max_counter = 15U, .ignore_quality_flag = true}, { 0 }, { 0 }}},              \
+  {.msg = {{0x420, (scc_bus), 8, 50U, .ignore_checksum = true, .ignore_counter = true, .ignore_quality_flag = true}, { 0 }, { 0 }}}, \
 
 #define HYUNDAI_FCEV_GAS_ADDR_CHECK \
   {.msg = {{0x91,  0, 8, 100U, .ignore_checksum = true, .ignore_counter = true, .ignore_quality_flag = true}, { 0 }, { 0 }}}, \
@@ -139,6 +140,13 @@ static void hyundai_rx_hook(const CANPacket_t *msg) {
     bool cruise_engaged = ((GET_BYTES_LE(msg, 0, 4) >> 13) & 0x3U) != 0U;
     hyundai_common_cruise_state_check(cruise_engaged);
   }
+  // apex: MADS independent lateral permission tracks MainMode_ACC (SCC11) on stock-SCC
+  if (!safety_setup.hyundai_longitudinal && msg_matches(msg, 0x420U, safety_setup.hyundai_camera_scc ? 2U : 0U)) {
+    bool main_on = GET_BIT(msg, 0U);
+    safety.acc_main_on = main_on;
+    safety.lateral_controls_allowed = ((safety_setup.alternative_experience & ALT_EXP_MADS) != 0) &&
+                                      main_on && !safety.safety_rx_checks_invalid && !safety.relay_malfunction;
+  }
 
   if (msg_matches(msg, 0x251U, 0U)) {
     int torque_driver_new = from_offset(GET_BYTES_LE(msg, 0, 2) & 0x7ffU, 1024);
@@ -176,6 +184,13 @@ static void hyundai_rx_hook(const CANPacket_t *msg) {
 
   if (msg_matches(msg, 0x394U, 0U)) {
     safety.brake_pressed = ((msg->data[5] >> 5U) & 0x3U) == 0x2U;
+    // apex: MADS independent lateral permission tracks TCS13.ACCEnable == 0 on OP-longitudinal
+    if (safety_setup.hyundai_longitudinal) {
+      bool acc_main = ((msg->data[5] >> 3U) & 0x3U) == 0U;
+      safety.acc_main_on = acc_main;
+      safety.lateral_controls_allowed = ((safety_setup.alternative_experience & ALT_EXP_MADS) != 0) &&
+                                        acc_main && !safety.safety_rx_checks_invalid && !safety.relay_malfunction;
+    }
   }
 }
 

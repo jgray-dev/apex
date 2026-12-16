@@ -44,6 +44,11 @@ def dmonitoringd_thread():
       params.put_bool("IsRhdDetected", DM.wheel_on_right)
 
 def main():
+  from openpilot import apex
+  if apex.DRIVER_MONITORING_OFF:  # apex: publish benign 20 Hz stub; DM model runs only in Driver View
+    from openpilot.apex.dm_stub import dm_stub_thread
+    dm_stub_thread()
+    return
   dmonitoringd_thread()
 
 

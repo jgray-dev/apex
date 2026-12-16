@@ -1,0 +1,101 @@
+#!/usr/bin/env bash
+# Verify every Apex upstream hook, syntax-compile all modified/custom Python modules,
+# confirm prebuilt + MADS Panda firmware artifacts, and run the Apex test suite.
+set -euo pipefail
+cd "$(git rev-parse --show-toplevel)"
+
+PY="${PYTHON:-}"
+if [[ -z "$PY" ]]; then
+  if [[ -x /usr/local/venv/bin/python3 ]]; then
+    PY=/usr/local/venv/bin/python3
+  elif command -v uv >/dev/null 2>&1; then
+    exec uv run --no-project --python 3.12 --with numpy --with pycapnp==2.1.0 env PYTHON=python3 bash "$0" "$@"
+  else
+    PY=/usr/bin/python3
+  fi
+fi
+
+echo "==> Checking prebuilt & Panda firmware artifacts"
+test -f prebuilt
+test -f panda/board/obj/panda_h7.bin.signed
+test -f panda/board/obj/bootstub.panda_h7.bin
+grep -q "DEBUG" panda/board/obj/version
+test -L jetlink || test -d jetlink_repo/jetlink
+
+echo "==> Checking Apex upstream hooks"
+hooks=(
+  "openpilot/selfdrive/car/card.py:ALT_EXP_MADS"
+  "openpilot/selfdrive/car/card.py:IGNORE_SEATBELT"
+  "openpilot/selfdrive/car/card.py:_sla_bridge"
+  "openpilot/selfdrive/car/car_events.py:IGNORE_SEATBELT"
+  "openpilot/selfdrive/car/car_events.py:IGNORE_ESC"
+  "openpilot/selfdrive/car/cruise.py:ENGAGEMENT_OFFSET_KPH"
+  "openpilot/selfdrive/monitoring/dmonitoringd.py:DRIVER_MONITORING_OFF"
+  "openpilot/selfdrive/selfdrived/selfdrived.py:MadsController"
+  "openpilot/selfdrive/selfdrived/selfdrived.py:jetlink_swaps"
+  "openpilot/selfdrive/selfdrived/events.py:speedTooHigh"
+  "openpilot/selfdrive/controls/controlsd.py:apex_brake"
+  "openpilot/selfdrive/controls/controlsd.py:blinker_pause"
+  "openpilot/selfdrive/controls/controlsd.py:knot_filter"
+  "openpilot/selfdrive/controls/lib/latcontrol_torque.py:_eps_governor"
+  "openpilot/selfdrive/controls/lib/longitudinal_mpc_lib/long_mpc.py:ENFORCE_FOLLOW"
+  "openpilot/selfdrive/controls/lib/longitudinal_planner.py:_apex_sla"
+  "openpilot/selfdrive/controls/plannerd.py:observe_buttons"
+  "openpilot/selfdrive/modeld/modeld.py:jetlink_model"
+  "openpilot/system/hardware/hardwared.py:shutdown_step"
+  "openpilot/system/manager/process_config.py:apex_web"
+  "openpilot/system/manager/process_config.py:jetlinkd"
+  "openpilot/system/manager/process_config.py:apex_mapd"
+  "openpilot/system/manager/process_config.py:apex_auto_updater"
+  "openpilot/system/loggerd/deleter.py:drive_retention"
+  "openpilot/selfdrive/ui/onroad/augmented_road_view.py:_apex_edge_glow"
+  "openpilot/selfdrive/ui/onroad/alert_renderer.py:is_quiet_alert"
+  "openpilot/selfdrive/ui/lib/prime_state.py:Offroad_UploadsIgnored"
+  "opendbc_repo/opendbc/car/hyundai/values.py:MANDO_RADAR"
+  "opendbc_repo/opendbc/car/hyundai/carcontroller.py:not CS.out.brakePressed"
+  "opendbc_repo/opendbc/car/hyundai/carstate.py:_apex_brake_pub"
+  "opendbc_repo/opendbc/safety/modes/hyundai.h:ALT_EXP_MADS"
+  "launch_chffrplus.sh:jetlink_repo/jetlink"
+)
+for spec in "${hooks[@]}"; do
+  file="${spec%%:*}"
+  pat="${spec#*:}"
+  grep -q "$pat" "$file" || { echo "FAIL: missing '$pat' in $file" >&2; exit 1; }
+done
+echo "    all ${#hooks[@]} hooks present"
+
+echo "==> Byte-compiling all Apex & modified Python modules"
+"$PY" -m py_compile \
+  openpilot/apex/*.py \
+  openpilot/apex/lateral/*.py \
+  openpilot/apex/jetlink/*.py \
+  openpilot/apex/sla/*.py \
+  openpilot/apex/hud/*.py \
+  openpilot/apex/web/*.py \
+  openpilot/apex/tests/*.py \
+  openpilot/selfdrive/car/card.py \
+  openpilot/selfdrive/car/car_events.py \
+  openpilot/selfdrive/car/cruise.py \
+  openpilot/selfdrive/monitoring/dmonitoringd.py \
+  openpilot/selfdrive/selfdrived/selfdrived.py \
+  openpilot/selfdrive/selfdrived/events.py \
+  openpilot/selfdrive/controls/controlsd.py \
+  openpilot/selfdrive/controls/plannerd.py \
+  openpilot/selfdrive/controls/lib/latcontrol_torque.py \
+  openpilot/selfdrive/controls/lib/longitudinal_mpc_lib/long_mpc.py \
+  openpilot/selfdrive/controls/lib/longitudinal_planner.py \
+  openpilot/selfdrive/modeld/modeld.py \
+  openpilot/system/hardware/hardwared.py \
+  openpilot/system/manager/process_config.py \
+  openpilot/system/loggerd/deleter.py \
+  openpilot/selfdrive/ui/onroad/augmented_road_view.py \
+  openpilot/selfdrive/ui/onroad/alert_renderer.py \
+  openpilot/selfdrive/ui/lib/prime_state.py \
+  opendbc_repo/opendbc/car/hyundai/values.py \
+  opendbc_repo/opendbc/car/hyundai/carcontroller.py \
+  opendbc_repo/opendbc/car/hyundai/carstate.py
+
+echo "==> Running Apex unit & integration tests"
+PYTHONPATH="$PWD:$PWD/opendbc_repo:$PWD/jetlink_repo" "$PY" -m unittest discover -s openpilot/apex/tests -v
+
+echo "==> Apex verification PASSED"

@@ -56,6 +56,13 @@ class CarState(CarStateBase):
     self.buttons_counter = 0
 
     self.cruise_info = {}
+    # apex: publish actual CAN TCS13.BrakeLight for onroad HUD status dot
+    self._apex_brake_pub = None
+    try:
+      from openpilot.apex.brake_light_shm import BrakeLightPublisher
+      self._apex_brake_pub = BrakeLightPublisher()
+    except Exception:
+      pass
 
     # On some cars, CLU15->CF_Clu_VehicleSpeed can oscillate faster than the dash updates. Sample at 5 Hz
     self.cluster_speed = 0
@@ -131,6 +138,11 @@ class CarState(CarStateBase):
       ret.cruiseState.speed = cp_cruise.vl["SCC11"]["VSetDis"] * speed_conv
 
     ret.brakePressed = cp.vl["TCS13"]["DriverOverride"] == 2  # 2 includes regen braking by user on HEV/EV
+    if self._apex_brake_pub is not None:  # apex: actual CAN brake lamp mirror
+      try:
+        self._apex_brake_pub.publish(bool(cp.vl["TCS13"]["BrakeLight"]))
+      except Exception:
+        pass
     ret.brakeHoldActive = cp.vl["TCS15"]["AVH_LAMP"] == 2  # 0 OFF, 1 ERROR, 2 ACTIVE, 3 READY
     ret.parkingBrake = cp.vl["TCS13"]["PBRAKE_ACT"] == 1
     ret.espDisabled = cp.vl["TCS11"]["TCS_PAS"] == 1

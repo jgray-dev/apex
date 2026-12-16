@@ -18,13 +18,18 @@ def main():
 
   ldw = LaneDepartureWarning()
   longitudinal_planner = LongitudinalPlanner(CP)
+  longitudinal_planner._is_metric = params.get_bool("IsMetric")
   pm = messaging.PubMaster(['longitudinalPlan', 'driverAssistance'])
   sm = messaging.SubMaster(['carControl', 'carState', 'controlsState', 'radarState', 'modelV2', 'selfdriveState', 'vehicleParameters'],
                            poll='modelV2')
 
   while True:
     sm.update()
+    if sm.updated['carState'] and longitudinal_planner._apex_sla is not None:
+      longitudinal_planner._apex_sla.observe_buttons(sm['carState'].buttonEvents)
     if sm.updated['modelV2']:
+      if sm.frame % 100 == 0:
+        longitudinal_planner._is_metric = params.get_bool("IsMetric")
       longitudinal_planner.update(sm)
       longitudinal_planner.publish(sm, pm)
 

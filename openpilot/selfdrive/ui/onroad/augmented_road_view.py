@@ -1,5 +1,9 @@
+import time
 import numpy as np
 import raylib_nb as rl
+from openpilot import apex
+from openpilot.apex.hud import ApexHudOverlays, EdgeGlow, FollowLine
+from openpilot.apex.mads import read_mads_state
 from openpilot.cereal import log
 from openpilot.cereal.visionipc import VisionStreamType
 from openpilot.selfdrive.ui import UI_BORDER_SIZE
@@ -47,6 +51,10 @@ class AugmentedRoadView(CameraView):
     self._hud_renderer = HudRenderer()
     self.alert_renderer = AlertRenderer()
     self.driver_state_renderer = DriverStateRenderer()
+    # apex: FunnyPilot Edge Glow + Blinker/BSD, 3D Follow Bar, CAN Brake Dot, SLA Sign, Jetlink Pill
+    self._apex_edge_glow = EdgeGlow()
+    self._apex_follow_line = FollowLine()
+    self._apex_overlays = ApexHudOverlays()
 
   def _render(self, rect):
     # Only render when system is started to avoid invalid data access
@@ -80,9 +88,30 @@ class AugmentedRoadView(CameraView):
 
     # Draw all UI overlays
     self.model_renderer.render(self._content_rect)
+    self._apex_follow_line.draw(self.model_renderer, ui_state.sm, self._content_rect)  # apex: 3D follow bar
+    # apex: Edge Glow + Blinker/BSD Side Glows (with MADS-aware status colors)
+    sm = ui_state.sm
+    cs = sm['carState']
+    cc = sm['carControl']
+    mads = read_mads_state() if apex.MADS_ENABLED else None
+    lat_on = bool(cc.latActive or (mads is not None and mads.lat_active))
+    long_on = bool(cc.longActive or (mads is not None and mads.long_active))
+    self._apex_edge_glow.render(
+      self._content_rect,
+      lat_active=lat_on,
+      long_active=long_on,
+      override=bool(ui_state.status == UIStatus.OVERRIDE or cs.steeringPressed),
+      left_blinker=bool(cs.leftBlinker),
+      right_blinker=bool(cs.rightBlinker),
+      left_bsd=bool(cs.leftBlindspot),
+      right_bsd=bool(cs.rightBlindspot),
+      time_s=time.monotonic(),
+    )
     self._hud_renderer.render(self._content_rect)
+    self._apex_overlays.render(self._content_rect, sm, ui_state.is_metric)  # apex: brake dot, SLA sign, Jetlink pill
     self.alert_renderer.render(self._content_rect)
-    self.driver_state_renderer.render(self._content_rect)
+    if not apex.DRIVER_MONITORING_OFF:  # apex: hide driver-face widget when DM is off
+      self.driver_state_renderer.render(self._content_rect)
 
     # Custom UI extension point - add custom overlays here
     # Use self._content_rect for positioning within camera bounds
@@ -103,11 +132,7 @@ class AugmentedRoadView(CameraView):
 
   def _draw_border(self, rect: rl.Rectangle):
     rl.draw_rectangle_lines_ex(rect, UI_BORDER_SIZE, rl.BLACK)
-    border_roundness = 0.12
-    border_color = BORDER_COLORS.get(ui_state.status, BORDER_COLORS[UIStatus.DISENGAGED])
-    border_rect = rl.Rectangle(rect.x + UI_BORDER_SIZE, rect.y + UI_BORDER_SIZE,
-                               rect.width - 2 * UI_BORDER_SIZE, rect.height - 2 * UI_BORDER_SIZE)
-    rl.draw_rectangle_rounded_lines_ex(border_rect, border_roundness, 10, UI_BORDER_SIZE, border_color)
+    # apex: EdgeGlow replaces the solid status ring; keep clean black outer frame only
 
   def _switch_stream_if_needed(self, sm):
     if sm['carParams'].openpilotLongitudinalControl and WIDE_CAM in self.available_streams:

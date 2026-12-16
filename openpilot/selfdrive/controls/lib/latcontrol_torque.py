@@ -1,7 +1,18 @@
 import math
+import time
 import numpy as np
 from collections import deque
 
+from openpilot import apex
+from openpilot.apex.lateral import (
+  BumpDamper,
+  EpsTorqueGovernor,
+  LatHandback,
+  PREVIEW_TIME,
+  SteeringMotionCredit,
+  motion_credit,
+  transfer_motion_credit,
+)
 from openpilot.cereal import log
 from opendbc.car.lateral import FRICTION_THRESHOLD, get_friction
 from openpilot.common.constants import ACCELERATION_DUE_TO_GRAVITY
@@ -30,6 +41,7 @@ LP_FILTER_CUTOFF_HZ = 1.2
 JERK_LOOKAHEAD_SECONDS = 0.19
 JERK_GAIN = 0.3
 LAT_ACCEL_REQUEST_BUFFER_SECONDS = 1.0
+INTEGRATOR_BLEED_TAU = 1.0  # apex: bleed PID integrator during sustained driver override
 VERSION = 1
 
 class LatControlTorque(LatControl):
@@ -45,6 +57,17 @@ class LatControlTorque(LatControl):
     self.lat_accel_request_buffer = deque([0.] * self.lat_accel_request_buffer_len , maxlen=self.lat_accel_request_buffer_len)
     self.lookahead_frames = int(JERK_LOOKAHEAD_SECONDS / self.dt)
     self.jerk_filter = FirstOrderFilter(0.0, 1 / (2 * np.pi * LP_FILTER_CUTOFF_HZ), self.dt)
+    # apex: Funnypilot 3.7.14 lateral filter pipeline (keeps live-learned latAccelFactor)
+    self._bump_damper = BumpDamper(self.dt)
+    self._motion_credit = SteeringMotionCredit()
+    self._handback = LatHandback(self.dt)
+    self._eps_governor = EpsTorqueGovernor(self.dt)
+    self._override_scale = 1.0
+
+  def reset(self):
+    super().reset()
+    self.pid.reset()
+    self._motion_credit.reset()
 
   def update_torque_parameters(self, latAccelFactor, latAccelOffset, friction):
     self.torque_params.latAccelFactor = latAccelFactor
@@ -56,9 +79,10 @@ class LatControlTorque(LatControl):
     self.pid.set_limits(self.lateral_accel_from_torque(self.steer_max, self.torque_params),
                         self.lateral_accel_from_torque(-self.steer_max, self.torque_params))
 
-  def update(self, active, CS, VM, params, steer_limited_by_safety, desired_curvature, curvature_limited, lat_delay):
+  def update(self, active, CS, VM, params, steer_limited_by_safety, desired_curvature, curvature_limited, lat_delay, calibrated_pose=None):
     pid_log = log.ControlsState.LateralTorqueState.new_message()
     pid_log.version = VERSION
+    now = time.monotonic()
     measured_curvature = -VM.calc_curvature(math.radians(CS.steeringAngleDeg - params.angleOffsetDeg), CS.vEgo, params.roll)
     measurement = measured_curvature * CS.vEgo ** 2
     future_desired_lateral_accel = desired_curvature * CS.vEgo ** 2
@@ -72,6 +96,38 @@ class LatControlTorque(LatControl):
     expected_lateral_accel = self.lat_accel_request_buffer[-delay_frames]
     setpoint = expected_lateral_accel
     error = setpoint - measurement
+    raw_measurement = measurement
+
+    # apex: bump / weight-transfer damper on calibrated IMU pitch-rate spikes
+    damp = 1.0
+    friction_credit = 0.0
+    if apex.LATERAL_FILTERS_ENABLED:
+      pitch_rate_deg = math.degrees(calibrated_pose.angular_velocity.pitch) if calibrated_pose is not None else 0.0
+      damp = self._bump_damper.update(pitch_rate_deg)
+      if damp < 1.0:
+        measurement = setpoint + damp * (measurement - setpoint)
+        error = setpoint - measurement
+
+      # apex: signed wheel-motion credit (handles K5's unsigned SAS_Speed)
+      wheel_rate = self._motion_credit.observe(CS.steeringAngleDeg, now)
+      measured_rate = -VM.calc_curvature(math.radians(wheel_rate), CS.vEgo, 0.0) * CS.vEgo ** 2
+      preview_frames = min(int(PREVIEW_TIME / self.dt), delay_frames - 1)
+      reference_travel = self.lat_accel_request_buffer[-delay_frames + preview_frames] - setpoint
+      motion_enabled = active and not (
+        CS.steeringPressed or self._handback.soft_integrator or self._bump_damper.active or
+        self._eps_governor.driver_limited or curvature_limited
+      )
+      motion_scale = self._motion_credit.correction_scale(
+        error, measured_rate, reference_travel, preview_frames * self.dt, CS.vEgo, enabled=motion_enabled
+      )
+      friction_error = error
+      error *= motion_scale
+    else:
+      friction_error = error
+      measured_rate = 0.0
+      preview_frames = 0
+      reference_travel = 0.0
+      motion_enabled = False
 
     lookahead_idx = int(np.clip(-delay_frames + self.lookahead_frames, -self.lat_accel_request_buffer_len+1, -2))
     raw_lateral_jerk = (self.lat_accel_request_buffer[lookahead_idx+1] - self.lat_accel_request_buffer[lookahead_idx-1]) / (2 * self.dt)
@@ -80,18 +136,51 @@ class LatControlTorque(LatControl):
     ff = gravity_adjusted_future_lateral_accel
     # latAccelOffset corrects roll compensation bias from device roll misalignment relative to car roll
     ff -= self.torque_params.latAccelOffset
-    ff += get_friction(error + JERK_GAIN * desired_lateral_jerk, lateral_accel_deadzone, FRICTION_THRESHOLD, self.torque_params)
+    friction_input_raw = friction_error + damp * JERK_GAIN * desired_lateral_jerk
+    if apex.LATERAL_FILTERS_ENABLED:
+      friction_credit = motion_credit(
+        friction_input_raw, measured_rate, reference_travel,
+        preview_frames * self.dt, CS.vEgo, enabled=motion_enabled,
+      )
+      if friction_input_raw * friction_error > 0.0:
+        friction_credit = max(friction_credit, self._motion_credit.credit)
+      friction_input = transfer_motion_credit(friction_input_raw, friction_input_raw, friction_credit)
+      friction_credit = abs(friction_input_raw - friction_input)
+    else:
+      friction_input = friction_input_raw
+    ff += get_friction(friction_input, lateral_accel_deadzone, FRICTION_THRESHOLD, self.torque_params)
 
     if not active:
       output_torque = 0.0
       pid_log.active = False
+      self._handback.reset()
+      self._override_scale = 1.0
+      self._eps_governor.reset()
+      self._bump_damper.reset()
     else:
       # do error correction in lateral acceleration space, convert at end to handle non-linear torque responses correctly
       pid_log.error = float(error)
 
-      freeze_integrator = steer_limited_by_safety or CS.steeringPressed or CS.vEgo < 5
+      if apex.LATERAL_FILTERS_ENABLED:
+        self._override_scale = self._handback.update(CS.steeringPressed, setpoint, raw_measurement, CS.steeringTorque)
+        if self._handback.engaged:
+          self.pid.i *= (1.0 - self.dt / INTEGRATOR_BLEED_TAU)
+        freeze_integrator = (
+          steer_limited_by_safety or CS.steeringPressed or CS.vEgo < 5 or
+          self._eps_governor.driver_limited or self._bump_damper.active or
+          self._handback.soft_integrator or self._motion_credit.credit > 0.001 or friction_credit > 0.001
+        )
+      else:
+        self._override_scale = 1.0
+        freeze_integrator = steer_limited_by_safety or CS.steeringPressed or CS.vEgo < 5
+
       output_lataccel = self.pid.update(pid_log.error, speed=CS.vEgo, feedforward=ff, freeze_integrator=freeze_integrator)
       output_torque = self.torque_from_lateral_accel(output_lataccel, self.torque_params)
+
+      if apex.LATERAL_FILTERS_ENABLED:
+        output_torque *= self._override_scale
+        # apex: EPS torque governor (K5 classic-CAN hardware mirror + damped recovery), LAST in torque chain
+        output_torque = -self._eps_governor.update(-output_torque, CS.steeringTorque)
 
       pid_log.active = True
       pid_log.p = float(self.pid.p)
@@ -99,10 +188,13 @@ class LatControlTorque(LatControl):
       pid_log.d = float(self.pid.d)
       pid_log.f = float(self.pid.f)
       pid_log.output = float(-output_torque) # TODO: log lat accel?
-      pid_log.actualLateralAccel = float(measurement)
+      pid_log.actualLateralAccel = float(raw_measurement)
       pid_log.desiredLateralAccel = float(setpoint)
       pid_log.desiredLateralJerk = float(desired_lateral_jerk)
-      pid_log.saturated = bool(self._check_saturation(self.steer_max - abs(output_torque) < 1e-3, CS, steer_limited_by_safety, curvature_limited))
+      pid_log.saturated = bool(self._check_saturation(
+        self.steer_max - abs(output_torque) < 1e-3 or self._eps_governor.driver_limited,
+        CS, steer_limited_by_safety, curvature_limited,
+      ))
 
     # TODO left is positive in this convention
     return -output_torque, 0.0, pid_log

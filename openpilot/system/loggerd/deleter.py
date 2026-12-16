@@ -2,6 +2,7 @@
 import os
 import shutil
 import threading
+from openpilot.apex.web import drive_retention
 from openpilot.common.hardware.hw import Paths
 from openpilot.common.swaglog import cloudlog
 from openpilot.system.loggerd.config import get_available_bytes, get_available_percent
@@ -54,9 +55,17 @@ def deleter_step() -> tuple[bool, str | None]:
 
   dirs = listdir_by_creation(Paths.log_root())
   preserved_dirs = get_preserved_segments(dirs)
+  try:  # apex: protect Web UI saved drives from deletion (fail closed if metadata unreadable)
+    saved_routes = drive_retention.read_saved(Paths.log_root())
+  except Exception:
+    cloudlog.exception("apex/deleter: saved-drive metadata unreadable, pausing deletion")
+    return True, None
 
   # remove the earliest directory we can
   for delete_dir in sorted(dirs, key=lambda d: (d in DELETE_LAST, d in preserved_dirs)):
+    route_name = drive_retention.segment_route(delete_dir)
+    if route_name and route_name in saved_routes:
+      continue
     delete_path = os.path.join(Paths.log_root(), delete_dir)
 
     if any(name.endswith(".lock") for name in os.listdir(delete_path)):

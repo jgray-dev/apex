@@ -1,0 +1,225 @@
+"""Apex: custom driving stack layered cleanly on Openpilot 1.0 (release-tizi).
+
+All Apex feature switches and core control primitives live here so upstream Openpilot
+files stay minimal (1-3 line `# apex` hooks) with zero on-device C++ rebuilds.
+"""
+from __future__ import annotations
+
+import json
+import math
+import os
+from pathlib import Path
+from typing import Any
+
+APEX_VERSION = "1.0.0"
+
+# Core feature switches
+IGNORE_SEATBELT = True          # seatbelt unlatched never disengages or blocks
+IGNORE_ESC = True               # ESC/TCS off never disengages or blocks (espActive kept)
+DRIVER_MONITORING_OFF = True    # DM model runs only in Driver View; dmonitoringd publishes 20 Hz stub
+MADS_ENABLED = True             # independent lateral & longitudinal control (MADS)
+BRAKE_ASSIST_ENABLED = True     # closed-loop lag-aware brake verification (K5-fitted)
+LATERAL_FILTERS_ENABLED = True  # Funnypilot 3.7.14 lateral filter pipeline
+ENFORCE_FOLLOW = True           # Funnypilot 3.7.14 follow distances & jerk factors
+FRESH_SET_PLUS_2MPH = True      # +2 mph on fresh SET; retained RES intent
+SLA_ENABLED = True              # Funnypilot Speed Limit Assist (tap-to-adopt + predictive ramp)
+JETLINK_ENABLED = True          # Jetlink phone big models + silent mid-drive ShadowUpgrade
+QUIET_ALERTS = True             # UI peace updates (quiet routine alerts, soft speedTooHigh, hide UploadsIgnored)
+
+# Panda safety alternative_experience bit for hardware MADS lateral permission
+ALT_EXP_MADS = 1 << 5  # 32
+
+# Persistent Apex JSON config (avoids modifying compiled common/params_keys.h)
+CONFIG_DIR = Path(os.environ.get("APEX_DATA_DIR", "/data/apex"))
+CONFIG_PATH = CONFIG_DIR / "config.json"
+
+DEFAULT_CONFIG: dict[str, Any] = {
+  "mads_enabled": True,
+  "mads_main_enables_lat": True,
+  "blinker_pause_lateral": True,
+  "blinker_min_speed_mph": 60.0,
+  "blinker_reengage_delay_s": 0.0,
+  "sla_enabled": True,
+  "sla_offset_pct": 0.0,
+  "jetlink_mode": "usb",        # "off" | "usb" | "ios"
+  "jetlink_charge_phone": False,
+  "jetlink_auto_upgrade": True,
+  "osm_state": "US",
+  "auto_update_offroad": True,
+  "edge_glow": True,
+  "follow_bar": True,
+  "brake_dot": True,
+}
+
+
+def load_config() -> dict[str, Any]:
+  cfg = dict(DEFAULT_CONFIG)
+  try:
+    raw = CONFIG_PATH.read_text(encoding="utf-8")
+    data = json.loads(raw)
+    if isinstance(data, dict):
+      cfg.update(data)
+  except (OSError, ValueError, TypeError):
+    pass
+  return cfg
+
+
+def save_config(updates: dict[str, Any]) -> dict[str, Any]:
+  cfg = load_config()
+  cfg.update(updates)
+  try:
+    CONFIG_DIR.mkdir(parents=True, exist_ok=True)
+    tmp = CONFIG_PATH.with_suffix(".tmp")
+    tmp.write_text(json.dumps(cfg, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+    os.replace(tmp, CONFIG_PATH)
+  except OSError:
+    pass
+  return cfg
+
+
+# ---------------------------------------------------------------------------
+# B1: Low-speed lateral torque taper (10 mph -> 0 mph)
+# ---------------------------------------------------------------------------
+TAPER_FULL_MPH = 10.0
+_MS_TO_MPH = 2.2369362920544
+
+
+def torque_taper_scale(v_ego: float) -> float:
+  """Linear 0..1 multiplier on lateral torque for v_ego (m/s); NaN/negative -> 0."""
+  if not isinstance(v_ego, (int, float)) or not math.isfinite(v_ego):
+    return 0.0
+  mph = v_ego * _MS_TO_MPH
+  if mph <= 0.0:
+    return 0.0
+  return min(1.0, mph / TAPER_FULL_MPH)
+
+
+# ---------------------------------------------------------------------------
+# B2: 0.3 s soft lateral engage ramp (paired with Funnypilot ModelSettle pause)
+# ---------------------------------------------------------------------------
+SOFT_ENGAGE_RAMP_S = 0.30
+
+
+class TorqueRamp:
+  """Ramps lateral torque 0 -> 1 over 0.30 s whenever lateral engages or returns from pause."""
+
+  def __init__(self, dt: float, ramp_s: float = SOFT_ENGAGE_RAMP_S):
+    self.step = dt / max(ramp_s, 1e-3)
+    self.scale = 0.0
+
+  def update(self, lat_active: bool) -> float:
+    if lat_active:
+      self.scale = min(1.0, self.scale + self.step)
+    else:
+      self.scale = 0.0
+    return self.scale
+
+
+# ---------------------------------------------------------------------------
+# Core 5: Closed-loop brake verification / BrakeAssist (Perihelion v3, K5-fitted)
+# ---------------------------------------------------------------------------
+# On the 2021 Kia K5, the ESC accepts SCC braking requests (ACC_REQ=1, brake lights on)
+# but delivers ~50-60% of requested deceleration above ~1 m/s^2. The brakes answer ~0.30 s
+# late, build at ~0.8 m/s^3, and settle over ~0.30 s. Shortfall is judged against what the
+# brakes SHOULD be delivering by now (delayed + rate-limited + filtered reference model).
+BRAKE_ASSIST_START = -0.3     # m/s^2: only assist real braking requests
+BRAKE_ASSIST_KI = 3.0         # 1/s: integral make-up rate
+BRAKE_ASSIST_KP = 0.0         # no instant term: only lasting shortfall is made up
+BRAKE_ASSIST_MAX = 1.0        # m/s^2 max extra braking command
+BRAKE_ASSIST_RATE = 3.0       # m/s^3 max boost growth rate
+BRAKE_ASSIST_RELEASE = 4.0    # m/s^3 boost release rate when target eases
+BRAKE_ASSIST_DEADBAND = 0.1   # m/s^2 shortfall deadband
+BRAKE_LAG_S = 0.30            # s hydraulic/ECU dead-time
+BRAKE_TAU_S = 0.30            # s settling time constant
+BRAKE_BUILD_RATE = 0.8        # m/s^3 K5 hydraulic build rate
+
+
+class BrakeAssist:
+  """Closed-loop lag-aware brake verification. Only ever adds braking; never reduces it."""
+
+  def __init__(self, dt: float, accel_min: float = -3.5):
+    self.dt = dt
+    self.accel_min = accel_min
+    self.boost = 0.0
+    self._delay = [0.0] * max(1, round(BRAKE_LAG_S / dt))
+    self._i = 0
+    self.expected = 0.0
+    self._ramp = 0.0
+
+  def _reset(self, a_ego: float) -> None:
+    self.boost = 0.0
+    a = min(0.0, a_ego) if math.isfinite(a_ego) else 0.0
+    self._delay = [a] * len(self._delay)
+    self.expected = a
+    self._ramp = a
+
+  def update(self, target: float, a_ego: float, v_ego: float, active: bool, pedal: bool, stopping: bool) -> float:
+    if not (math.isfinite(target) and math.isfinite(a_ego) and math.isfinite(v_ego)):
+      self._reset(0.0)
+      return target
+    if not active or pedal:
+      self._reset(a_ego)
+      return target
+    delayed = self._delay[self._i]
+    self._delay[self._i] = min(0.0, target)
+    self._i = (self._i + 1) % len(self._delay)
+    du = delayed - self._ramp
+    self._ramp += max(-BRAKE_BUILD_RATE * self.dt, du)
+    self.expected += (self._ramp - self.expected) * min(1.0, self.dt / BRAKE_TAU_S)
+    if target > BRAKE_ASSIST_START or stopping:
+      self.boost = min(0.0, self.boost + BRAKE_ASSIST_RELEASE * self.dt)
+      return max(self.accel_min, min(target, target + self.boost))
+    shortfall = self.expected - a_ego if self.expected <= BRAKE_ASSIST_START else 0.0
+    if shortfall < -BRAKE_ASSIST_DEADBAND:
+      self.boost += max(-BRAKE_ASSIST_RATE * self.dt, BRAKE_ASSIST_KI * shortfall * self.dt)
+    elif shortfall > BRAKE_ASSIST_DEADBAND:
+      self.boost = min(0.0, self.boost + BRAKE_ASSIST_KI * shortfall * self.dt)
+    self.boost = max(-BRAKE_ASSIST_MAX, min(0.0, self.boost))
+    extra = self.boost + BRAKE_ASSIST_KP * min(0.0, shortfall)
+    extra *= min(1.0, max(0.0, v_ego / 3.0))  # smooth final stop below ~7 mph
+    return max(self.accel_min, min(target, target + extra))
+
+
+# ---------------------------------------------------------------------------
+# C1: Exact Funnypilot 3.7.14 follow distances & jerk factors
+# ---------------------------------------------------------------------------
+FOLLOW_S = {0: 1.25, 1: 1.60, 2: 2.05}    # aggressive, standard, relaxed
+FOLLOW_LOW_SPEED_CUSHION_S = 0.35         # full below 4 m/s (~9 mph), gone by 14 m/s (~31 mph)
+FOLLOW_CUSHION_BP = (4.0, 14.0)
+STOP_DISTANCE_TARGET = 7.5                # Funnypilot 3.7.14 stopped gap (stock OP 1.0 = 6.0 m)
+STOP_DISTANCE_STOCK = 6.0
+FOLLOW_STOPPED_EXTRA_M = STOP_DISTANCE_TARGET - STOP_DISTANCE_STOCK  # 1.5 m
+JERK_FACTORS = {0: 0.5, 1: 1.0, 2: 2.0}   # aggressive, standard, relaxed
+
+_PERSONALITY_NAMES = {"aggressive": 0, "standard": 1, "relaxed": 2}
+
+
+def personality_index(personality: Any) -> int:
+  """Return 0/1/2 from plain int or capnp _DynamicEnum safely (never raises)."""
+  raw = getattr(personality, "raw", personality)
+  try:
+    i = int(raw)
+  except (TypeError, ValueError):
+    i = _PERSONALITY_NAMES.get(str(personality), 1)
+  return i if i in FOLLOW_S else 1
+
+
+def follow_time(personality: Any, v_ego: float | None = None) -> float:
+  """Exact Funnypilot 3.7.14 speed-adjusted follow headway."""
+  t = FOLLOW_S[personality_index(personality)]
+  if v_ego is not None and math.isfinite(v_ego):
+    lo, hi = FOLLOW_CUSHION_BP
+    frac = min(1.0, max(0.0, (hi - v_ego) / (hi - lo)))
+    t += FOLLOW_LOW_SPEED_CUSHION_S * frac
+  return float(t)
+
+
+def jerk_factor(personality: Any) -> float:
+  """Exact Funnypilot 3.7.14 MPC jerk factor per personality."""
+  return float(JERK_FACTORS[personality_index(personality)])
+
+
+def desired_follow_distance(v_ego: float, personality: Any) -> float:
+  """Held steady-state following gap (m) for the 3D road-projected follow guide bar."""
+  v = max(0.0, float(v_ego)) if math.isfinite(v_ego) else 0.0
+  return follow_time(personality, v) * v + STOP_DISTANCE_TARGET

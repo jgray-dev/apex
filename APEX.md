@@ -1,0 +1,42 @@
+# Apex
+
+**Apex** is a custom driving stack layered cleanly on **Openpilot 1.0 (`release-tizi`, prebuilt for comma 3X)** with **zero on-device C++ compilation** — combining Openpilot 1.0's Autospeed, Scarab model, and Raylib UI with the best road-proven features from **Funnypilot 3.7.14** and **Perihelion**.
+
+## Features Included
+
+### Core Driving & Safety
+- **No Driver Monitoring** — `dmonitoringmodeld` runs only in Driver View (`IsDriverViewEnabled`); `dmonitoringd` publishes a clean 20 Hz benign stub (`openpilot/apex/dm_stub.py`), freeing compute and eliminating DM/sleep lockouts.
+- **No Seatbelt Disengagement** — masked at source in `card.py` and guarded in `car_events.py`.
+- **No TC/ESC-Off Disengagement** — `espDisabled` ignored in `car_events.py` (`espActive` preserved).
+- **Independent Lateral & Longitudinal (MADS)** — full hardware-enforced MADS (`panda_h7.bin.signed` compiled with `ALLOW_DEBUG` + `ALT_EXP_MADS`, plus `openpilot/apex/mads.py`). Cruise Main arms lateral; lateral stays active across brake/cancel/cruise-off; LKAS/LFA button toggles lateral independently; `steer_limited_by_safety` fixed for lateral-only drives.
+- **Closed-Loop Brake Verification (`BrakeAssist`)** — Perihelion v3 K5-fitted lag-aware closed-loop brake assist (`0.30 s` delay, `0.8 m/s³` build rate, `0.30 s` tau, integral-only `KI=3.0`, max `+1.0 m/s²` extra, bounded at `-3.5 m/s²`, low-speed fade `<7 mph`, instant reset on pedals).
+- **2021 Kia K5 / Hyundai** — `HyundaiFlags.MANDO_RADAR` enabled (`RADAR_TRACK_500..51F` on bus 1, automatic vision fallback); brake-with-lead `CLU11 CANCEL` disengage chime silenced; actual CAN `TCS13.BrakeLight` published to `/dev/shm/apex_brake`.
+
+### Lateral Smoothing & Comfort
+- **Funnypilot 3.7.14 Lateral Filter Pipeline** (`openpilot/apex/lateral/`): zero-lag predictive `KnotFilter`, C1 monotone cubic `LatSmoother`, IMU `BumpDamper`, signed `SteeringMotionCredit` (for K5's unsigned `SAS_Speed`), graded `LatHandback` + integrator bleed, and K5 `EpsTorqueGovernor` (applied last). `torqued` continues live-learning `latAccelFactor`.
+- **Low-Speed Torque Taper (10 → 0 mph)** — linear 100% @ 10 mph → 50% @ 5 mph → 0% @ 0 mph.
+- **0.3 s Soft Engage Ramp + Funnypilot `ModelSettle` Post-Blinker Hold** — lateral pauses on blinker, stays off after blinker turns off until `ModelSettle` confirms consistent/accurate predictions (`>= 0.30 s` / 6 frames or `0.67 s` fallback), then softly ramps torque `0 → 100%` over `0.30 s`.
+
+### Longitudinal, Follow Distances & Speed Limit Assist
+- **Openpilot 1.0 Native Autospeed** — untouched planner + `BrakeAssist`.
+- **Exact Funnypilot 3.7.14 Follow Distances** — Aggressive `1.25 s`, Standard `1.60 s`, Relaxed `2.05 s`, `+0.35 s` low-speed cushion (`4..14 m/s`), `7.5 m` stopped gap, `relaxed jerk_factor = 2.0`.
+- **Fresh SET +2 mph & Retained RES Intent** (`cruise.py`).
+- **Exact Funnypilot Speed Limit Assist (SLA)** (`openpilot/apex/sla/`) — 6 s `preActive` arrow tap-to-adopt (adopts set speed unchanged, carries `%` offset across zones), predictive set-speed ramp ahead of slower/faster zones (arriving 3 s early, monotone latch, dropout grace, mid-ramp delta adjustment), coast-only pre-zone gas gate, supervised `pfeiferj/openpilot-mapd`, and offroad Wi-Fi map/model auto-updater.
+
+### Jetlink (Phone Big Models)
+- **Jetlink v0.9.0** (`jetlink_repo/` + `openpilot/apex/jetlink/`) — runs big models on your phone over USB-C without custom `params_keys.h`.
+- **Silent Mid-Drive Model Swapping (`ShadowUpgrade`)** — runs big model in shadow for 40 frames (2 s) while the small model drives, then swaps seamlessly at the next calm window with zero alerting or disengaging. Fallback to small model is instantaneous and silent.
+
+### Onroad HUD & Web UI
+- **Onroad HUD** (`openpilot/apex/hud/`): FunnyPilot Edge Glow (MADS-aware colors, breathing override, pulsing amber blinker & sliding red BSD side glows), 3D road-projected Follow-Distance Guide Bar, bottom-left CAN Brake-Lamp Status Dot, text-free SLA Speed Sign with 400 m countdown, top-right Jetlink status pill, and UI peace updates (quiet routine alerts, silent `speedTooHigh`, hidden `Offroad_UploadsIgnored`).
+- **Web Dashboard (`http://<device-ip>:8888`)** (`openpilot/apex/web/`): 100% Python stdlib HTTP + WebSocket server with Overview, Branch Flasher, Update Maps, Restart/Reboot, **Drives HLS Dashcam Viewer** (video playback, 1 Hz telemetry scrub ribbon, Save/Unsave protection wired into `deleter.py`, streamed `.tar` downloads, Delete), **WebSocket PTY Terminal**, and **Verify Diagnostics**.
+
+## Quick Deploy to comma 3X (Zero On-Device Compile)
+
+```bash
+DEVICE=comma@<device-ip> scripts/apex-deploy stage
+DEVICE=comma@<device-ip> scripts/apex-deploy agnos
+DEVICE=comma@<device-ip> scripts/apex-deploy activate
+ssh comma@<device-ip> sudo reboot
+DEVICE=comma@<device-ip> scripts/apex-deploy finish
+```

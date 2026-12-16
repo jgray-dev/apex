@@ -3,6 +3,7 @@ import os
 import time
 import threading
 
+from openpilot import apex
 import openpilot.cereal.messaging as messaging
 
 from openpilot.cereal import log
@@ -109,7 +110,7 @@ class Car:
       self.CI, self.CP = CI, CI.CP
       self.RI = RI
 
-    self.CP.alternativeExperience = 0
+    self.CP.alternativeExperience = apex.ALT_EXP_MADS if apex.MADS_ENABLED else 0  # apex: enable Panda MADS lateral permission
     openpilot_enabled_toggle = self.params.get_bool("OpenpilotEnabledToggle")
     controller_available = self.CI.CC is not None and openpilot_enabled_toggle and not self.CP.dashcamOnly
     self.CP.passive = not controller_available or self.CP.dashcamOnly
@@ -151,6 +152,11 @@ class Car:
     self.params.put("CarParamsPersistent", cp_bytes)
 
     self.v_cruise_helper = VCruiseHelper(self.CP)
+    if apex.SLA_ENABLED:  # apex: Funnypilot SLA cruise bridge (swallow confirm press + display-grid ramp)
+      from openpilot.apex.sla import SlaCruiseBridge
+      self._sla_bridge = SlaCruiseBridge()
+      self.v_cruise_helper._sla_pre_active_confirm = self._sla_bridge.pre_active_confirm
+      self.v_cruise_helper._sla_update_cruise = self._sla_bridge.update_v_cruise
 
     self.is_metric = self.params.get_bool("IsMetric")
     self.initial_cruise_speed = self.params.get("InitialCruiseSpeedKph", return_default=True)
@@ -166,6 +172,8 @@ class Car:
 
     # Update carState from CAN
     CS = self.CI.update(can_list)
+    if apex.IGNORE_SEATBELT:  # apex: mask seatbelt at source so all downstream gates see latched
+      CS.seatbeltUnlatched = False
 
     # Update radar tracks from CAN
     RD: structs.RadarDataT | None = self.RI.update(can_list)

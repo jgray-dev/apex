@@ -44,6 +44,8 @@ from openpilot.selfdrive.modeld.parse_model_outputs import Parser
 from openpilot.selfdrive.modeld.fill_model_msg import fill_model_msg, fill_driving_model_data, fill_pose_msg, PublishState
 from openpilot.selfdrive.modeld.constants import ModelConstants, Plan
 from openpilot.selfdrive.modeld.helpers import MODELS_DIR, chestnut_present, chestnut_compiled, modeld_pkl_path, load_oob, wait_for_chestnut
+from openpilot.apex.jetlink import adapter as jetlink_adapter
+from openpilot.apex.jetlink.status import start_latency_writer
 
 SEND_RAW_PRED = os.getenv('SEND_RAW_PRED')
 
@@ -244,8 +246,8 @@ class ModelState:
 def main(demo=False):
   cloudlog.warning("modeld init")
 
-  # a cable is a chestnut on its way, unless a USB host is on it
-  CHESTNUT = chestnut_compiled() and (chestnut_present() or (cable_connected() and not usb_host_connected()))
+  # a cable is a chestnut on its way, unless a USB host or Jetlink phone is on it
+  CHESTNUT = chestnut_compiled() and (chestnut_present() or (cable_connected() and not jetlink_adapter.link_on() and not usb_host_connected()))
   if CHESTNUT:
     from tinygrad.runtime.ops_amd import AMDDevice
     AMDDevice.wait_timeout_ms = 3000
@@ -310,6 +312,14 @@ def main(demo=False):
   if model is None:
     model = small_model
   assert model is not None
+  # apex: attach Jetlink JoiningModelState (with ShadowUpgrade) before going realtime
+  HOOKS = jetlink_adapter.hooks()
+  jetlink_model = None
+  if HOOKS.prepare(CHESTNUT):
+    model = HOOKS.attach(model, small_model, cam_w, cam_h)
+    jetlink_model = model if model is not small_model else None
+    if jetlink_model is not None:
+      start_latency_writer(jetlink_model)
   params.put_bool("ChestnutLoading", False)
   cloudlog.warning(f"models loaded in {time.monotonic() - st:.1f}s, modeld starting")
 
@@ -416,6 +426,8 @@ def main(demo=False):
     run_count = run_count + 1
 
     frame_drop_ratio = frames_dropped / (1 + frames_dropped)
+    if jetlink_model is not None:
+      jetlink_model.frame_drop_ratio = frame_drop_ratio
 
     bufs = {name: buf_extra if 'big' in name else buf_main for name in model.vision_input_names}
     transforms = {name: model_transform_extra if 'big' in name else model_transform_main for name in model.vision_input_names}
@@ -434,6 +446,8 @@ def main(demo=False):
       send_chestnut = (chestnut_state is not None and
                        run_count % round(ModelConstants.MODEL_RUN_FREQ / SERVICE_LIST['chestnutGpuState'].frequency) == 0)
       model_output = model.run(bufs, transforms, inputs, chestnut_state.send if send_chestnut else None)
+      if jetlink_model is not None and HOOKS.handed_over(model):
+        run_count = 0
     except Exception:
       if not model.chestnut:
         raise

@@ -1,6 +1,9 @@
 #!/usr/bin/env python3
 import numpy as np
 
+from openpilot import apex
+from openpilot.apex.brake_light_shm import FollowPublisher
+from openpilot.apex.sla import SpeedLimitAssist
 import openpilot.cereal.messaging as messaging
 from opendbc.car.interfaces import ACCEL_MIN, ACCEL_MAX
 from openpilot.common.constants import CV
@@ -39,6 +42,9 @@ class LongitudinalPlanner:
     self.dt = dt
     self.accel_boost = AccelBoost()
     self.curve_speed = CurveSpeed(dt)
+    self._apex_follow_pub = FollowPublisher()  # apex: publish follow distance for 3D HUD guide bar
+    self._apex_sla = SpeedLimitAssist() if apex.SLA_ENABLED else None  # apex: Funnypilot exact SLA
+    self._is_metric = False
 
     self.v_desired_filter = FirstOrderFilter(init_v, 2.0, self.dt)
     self.a_cruise = init_a
@@ -54,6 +60,20 @@ class LongitudinalPlanner:
     personality = sm['selfdriveState'].personality
     v_cruise_kph = min(sm['carState'].vCruise, V_CRUISE_MAX)
     v_cruise = v_cruise_kph * CV.KPH_TO_MS
+    # apex: Funnypilot exact Speed Limit Assist (predictive ramp + pre-zone coast-only gas gate)
+    sla_gas_gate = False
+    if self._apex_sla is not None:
+      sla_target = self._apex_sla.update(
+        long_enabled=bool(sm['selfdriveState'].enabled and self.CP.openpilotLongitudinalControl),
+        v_ego=v_ego,
+        a_ego=sm['carState'].aEgo,
+        v_cruise_kph=sm['carState'].vCruise,
+        is_metric=self._is_metric,
+        button_events=sm['carState'].buttonEvents,
+      )
+      if sla_target < V_CRUISE_UNSET and sla_target > 0.0:
+        v_cruise = min(v_cruise, sla_target)
+      sla_gas_gate = self._apex_sla.gas_gate_active
     a_cruise_min = A_CRUISE_MIN
     if sm['controlsState'].forceDecel:
       v_cruise = 0.0
@@ -118,10 +138,21 @@ class LongitudinalPlanner:
                   (output_a_target_e2e, LongitudinalPlanSource.e2e, output_should_stop_e2e)]
 
     output_a_target, self.mpc.source, _ = min(candidates, key=lambda c: c[0])
+    if sla_gas_gate:  # apex: SLA pre-zone gas gate is throttle-only (coast, never brake)
+      output_a_target = min(output_a_target, 0.0)
     self.output_should_stop = any(should_stop for _, _, should_stop in candidates)
     self.output_a_target = np.clip(output_a_target, ACCEL_MIN, ACCEL_MAX)
 
     self.v_desired_filter.x = self.v_desired_filter.x + self.dt * (self.output_a_target + a_prev) / 2.0
+    # apex: publish held follow distance + lead distance for 3D road-projected follow guide bar
+    lead_one = sm['radarState'].leadOne
+    t_f = apex.follow_time(personality, v_ego)
+    self._apex_follow_pub.publish(
+      apex.desired_follow_distance(v_ego, personality),
+      t_f,
+      bool(lead_one.present),
+      float(lead_one.dRel) if lead_one.present else 0.0,
+    )
 
   def publish(self, sm, pm):
     plan_send = messaging.new_message('longitudinalPlan')

@@ -45,6 +45,7 @@
 #endif
 
 #define GET_FLAG(value, mask) (((value) & (mask)) == (mask))
+#define ALT_EXP_MADS (1 << 5)  // apex: MADS independent lateral controls allowed
 
 // length of an RX check array; fails to compile if it has more checks than rx_status can track:
 // the array size is then negative ("size of unnamed array is negative"), which every compiler must diagnose
@@ -278,6 +279,7 @@ typedef struct {
 typedef struct {
   // This can be set by the safety hooks
   bool controls_allowed;
+  bool lateral_controls_allowed;  // apex: MADS independent lateral permission
   bool relay_malfunction;
   bool gas_pressed;
   bool gas_pressed_prev;

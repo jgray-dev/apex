@@ -1,0 +1,469 @@
+"""Comprehensive test suite for Apex (runs cleanly on host Python without C++ build)."""
+from __future__ import annotations
+
+import asyncio
+import json
+import math
+import os
+import sys
+import tempfile
+import time
+import types
+import unittest
+from pathlib import Path
+from unittest import mock
+
+import numpy as np
+
+REPO = Path(__file__).resolve().parents[3]
+for p in (str(REPO), str(REPO / "opendbc_repo"), str(REPO / "jetlink_repo")):
+  if p not in sys.path:
+    sys.path.insert(0, p)
+
+from openpilot import apex
+from openpilot.apex.lateral import (
+  BumpDamper,
+  EpsTorqueGovernor,
+  KnotFilter,
+  LatHandback,
+  LatSmoother,
+  ModelSettle,
+  SteeringMotionCredit,
+)
+
+
+class _DummyEnum:
+  def __init__(self, raw: int, name: str = ""):
+    self.raw = raw
+    self._name = name
+
+  def __str__(self) -> str:
+    return self._name or str(self.raw)
+
+
+class TestApexCorePrimitives(unittest.TestCase):
+  def test_torque_taper_scale(self):
+    self.assertEqual(apex.torque_taper_scale(0.0), 0.0)
+    self.assertEqual(apex.torque_taper_scale(-2.0), 0.0)
+    self.assertEqual(apex.torque_taper_scale(float("nan")), 0.0)
+    self.assertAlmostEqual(apex.torque_taper_scale(5.0 / 2.2369362920544), 0.5, places=3)
+    self.assertEqual(apex.torque_taper_scale(10.0 / 2.2369362920544), 1.0)
+    self.assertEqual(apex.torque_taper_scale(30.0), 1.0)
+
+  def test_soft_engage_ramp_0_3s(self):
+    ramp = apex.TorqueRamp(0.01, ramp_s=0.30)
+    for _ in range(15):
+      ramp.update(True)
+    self.assertAlmostEqual(ramp.scale, 0.5, places=2)
+    for _ in range(20):
+      ramp.update(True)
+    self.assertAlmostEqual(ramp.scale, 1.0, places=6)
+    self.assertEqual(ramp.update(False), 0.0)
+
+  def test_brake_assist_lag_aware_and_bounded(self):
+    ba = apex.BrakeAssist(0.01)
+    # During initial 0.30 s hydraulic dead-time, zero extra boost should be added
+    for _ in range(30):
+      out = ba.update(-1.5, a_ego=0.0, v_ego=20.0, active=True, pedal=False, stopping=False)
+    self.assertAlmostEqual(out, -1.5, places=3)
+    self.assertAlmostEqual(ba.boost, 0.0, places=3)
+
+    # Sustained 50% shortfall (-2.0 asked, -1.0 delivered) -> boost builds smoothly, capped at -1.0 extra
+    for _ in range(300):
+      out = ba.update(-2.0, a_ego=-1.0, v_ego=20.0, active=True, pedal=False, stopping=False)
+    self.assertLess(out, -2.8)
+    self.assertGreaterEqual(out, -3.001)
+    self.assertGreaterEqual(ba.boost, -1.001)
+
+    # Low-speed fade below 3.0 m/s keeps final stops smooth
+    out_slow = ba.update(-2.0, a_ego=-1.0, v_ego=0.5, active=True, pedal=False, stopping=False)
+    self.assertGreater(out_slow, out)
+
+    # Pedal press resets boost immediately
+    out_pedal = ba.update(-2.0, a_ego=-1.0, v_ego=20.0, active=True, pedal=True, stopping=False)
+    self.assertEqual(out_pedal, -2.0)
+    self.assertEqual(ba.boost, 0.0)
+
+    # Never exceeds ACCEL_MIN (-3.5)
+    for _ in range(300):
+      out_hard = ba.update(-3.2, a_ego=-1.0, v_ego=20.0, active=True, pedal=False, stopping=False)
+    self.assertGreaterEqual(out_hard, -3.5)
+
+  def test_follow_distances_funnypilot_exact(self):
+    # Highway speeds (>= 14 m/s): exact 1.25 / 1.60 / 2.05
+    self.assertAlmostEqual(apex.follow_time(0, 25.0), 1.25)
+    self.assertAlmostEqual(apex.follow_time(1, 25.0), 1.60)
+    self.assertAlmostEqual(apex.follow_time(2, 25.0), 2.05)
+    # City speeds (<= 4 m/s): +0.35 s cushion
+    self.assertAlmostEqual(apex.follow_time(0, 2.0), 1.60)
+    self.assertAlmostEqual(apex.follow_time(1, 2.0), 1.95)
+    self.assertAlmostEqual(apex.follow_time(2, 2.0), 2.40)
+    # Midpoint (9 m/s): +0.175 s
+    self.assertAlmostEqual(apex.follow_time(1, 9.0), 1.775)
+    # DynamicEnum-like object never crashes
+    self.assertAlmostEqual(apex.follow_time(_DummyEnum(2, "relaxed"), 20.0), 2.05)
+    # Jerk factors
+    self.assertEqual(apex.jerk_factor(0), 0.5)
+    self.assertEqual(apex.jerk_factor(1), 1.0)
+    self.assertEqual(apex.jerk_factor(2), 2.0)
+    # Stopped gap = 7.5 m
+    self.assertAlmostEqual(apex.desired_follow_distance(0.0, 1), 7.5)
+
+
+class TestLateralFilters(unittest.TestCase):
+  def test_knot_filter_zero_lag_and_contraction(self):
+    kf = KnotFilter(enabled=True)
+    self.assertEqual(kf.update(0.005, 20.0), 0.005)
+    kf.set_prediction(0.006)
+    # Perfectly predicted knot passes through bit-identical
+    self.assertAlmostEqual(kf.update(0.006, 20.0), 0.006, places=9)
+    # Unpredicted small jitter gets damped
+    kf.set_prediction(0.006)
+    out = kf.update(0.0065, 20.0)
+    self.assertLess(out, 0.0065)
+    self.assertGreater(out, 0.006)
+
+  def test_lat_smoother_monotone_and_bounded(self):
+    ls = LatSmoother()
+    ls.reset(0.0)
+    vals = []
+    t0 = 100.0
+    for i in range(5):
+      v = ls.update(0.01, new_knot=(i == 0), mono_t=t0 + i * 0.01, next_curv_est=0.015)
+      vals.append(v)
+    self.assertTrue(all(vals[i] <= vals[i + 1] + 1e-12 for i in range(4)))
+    self.assertAlmostEqual(vals[-1], 0.01, places=6)
+
+  def test_bump_damper_motion_credit_handback_eps(self):
+    bd = BumpDamper(0.01)
+    self.assertEqual(bd.update(1.0), 1.0)
+    self.assertAlmostEqual(bd.update(6.5), 0.40)
+    self.assertTrue(bd.active)
+
+    mc = SteeringMotionCredit()
+    for i in range(10):
+      mc.observe(float(i) * 0.5, 1.0 + i * 0.01)
+    self.assertGreater(mc.rate_deg, 10.0)
+
+    hb = LatHandback(0.01)
+    for _ in range(50):
+      s = hb.update(True, 1.5, 0.0, 200.0)
+    self.assertTrue(hb.engaged)
+    self.assertLess(s, 0.85)
+    for _ in range(40):
+      hb.update(False, 1.5, 0.0, 0.0)
+    self.assertFalse(hb.engaged)
+
+    gov = EpsTorqueGovernor(0.01)
+    t_out = gov.update(1.0, -250.0)  # opposing driver torque shrinks allowance
+    self.assertLess(t_out, 0.5)
+
+
+class TestModelSettleAndBlinkerPause(unittest.TestCase):
+  def _make_model(self, curv: float = 0.0, rate: float = 0.0, lc_state: str = "off"):
+    return types.SimpleNamespace(
+      meta=types.SimpleNamespace(laneChangeState=lc_state),
+      orientationRate=types.SimpleNamespace(t=[0.0, 0.5, 1.0, 1.5], z=[rate, rate, rate, rate]),
+      action=types.SimpleNamespace(desiredCurvature=curv),
+    )
+
+  def test_model_settle_requires_consistent_frames(self):
+    ms = ModelSettle()
+    m = self._make_model(0.0, 0.0)
+    settled = False
+    for i in range(8):
+      t = 10.0 + i * 0.05
+      settled = ms.update(m, now=t, received=t, stamp=int(t * 1e9), valid=True, speed=15.0, measured_curvature=0.0)
+    self.assertTrue(settled)
+
+  def test_blinker_pause_stays_off_until_model_consistent(self):
+    from openpilot.apex.lateral.blinker_pause import BlinkerPauseLateral
+    bp = BlinkerPauseLateral()
+    bp.enabled = True
+    bp.min_speed_ms = 30.0
+    bp.reengage_delay = 0.0
+    m = self._make_model(0.0, 0.0)
+    cs_blink = types.SimpleNamespace(leftBlinker=True, rightBlinker=False, vEgo=15.0)
+    self.assertTrue(bp.update(cs_blink, model=m, now=1.0, received=1.0, stamp=100, valid=True, measured_curvature=0.0))
+    # Blinker turns off: stays paused while model settles (< 0.30 s)
+    cs_off = types.SimpleNamespace(leftBlinker=False, rightBlinker=False, vEgo=15.0)
+    self.assertTrue(bp.update(cs_off, model=m, now=1.05, received=1.05, stamp=105, valid=True, measured_curvature=0.0))
+    # After 7 consistent 20 Hz frames (>= 0.30 s), releases with reason='model'
+    paused = True
+    for i in range(2, 10):
+      t = 1.0 + i * 0.05
+      paused = bp.update(cs_off, model=m, now=t, received=t, stamp=int(t * 1e9), valid=True, measured_curvature=0.0)
+      if not paused:
+        break
+    self.assertFalse(paused)
+    self.assertEqual(bp.release_reason, "model")
+
+
+class TestMadsController(unittest.TestCase):
+  def test_mads_independent_axes_and_lkas_toggle(self):
+    from opendbc.car.structs import car
+    from openpilot.apex.mads import MadsController
+
+    GearShifter = car.CarState.GearShifter
+    ButtonType = car.CarState.ButtonEvent.Type
+    cp = types.SimpleNamespace(passive=False)
+    mc = MadsController(cp)
+    mc.feature_enabled = True
+    mc.main_enables_lat = True
+
+    def make_cs(*, main=True, gear=GearShifter.drive, door=False, lkas_press=False):
+      btns = [types.SimpleNamespace(type=ButtonType.lkas, pressed=True)] if lkas_press else []
+      return types.SimpleNamespace(
+        cruiseState=types.SimpleNamespace(available=main),
+        buttonEvents=btns,
+        steerFaultPermanent=False,
+        steerFaultTemporary=False,
+        canValid=True,
+        gearShifter=gear,
+        doorOpen=door,
+        brakeHoldActive=False,
+        parkingBrake=False,
+      )
+
+    # Main turns ON -> MADS lateral enabled & active even while cruise (long) is OFF
+    en, act, paused = mc.update(make_cs(main=True), selfdrive_enabled=False, selfdrive_active=False, initialized=True)
+    self.assertEqual((en, act, paused), (True, True, False))
+
+    # Reverse gear -> silently pauses, auto-resumes back in Drive
+    en, act, paused = mc.update(make_cs(main=True, gear=GearShifter.reverse), False, False, True)
+    self.assertEqual((en, act, paused), (True, False, True))
+    en, act, paused = mc.update(make_cs(main=True, gear=GearShifter.drive), False, False, True)
+    self.assertEqual((en, act, paused), (True, True, False))
+
+    # LKAS button toggles lateral OFF while Main & ACC remain ON (longitudinal-only!)
+    en, act, paused = mc.update(make_cs(main=True, lkas_press=True), selfdrive_enabled=True, selfdrive_active=True, initialized=True)
+    self.assertEqual((en, act, paused), (False, False, False))
+
+    # LKAS button toggles lateral back ON
+    en, act, paused = mc.update(make_cs(main=True, lkas_press=True), selfdrive_enabled=True, selfdrive_active=True, initialized=True)
+    self.assertEqual((en, act, paused), (True, True, False))
+
+    # Main turns OFF -> disarms lateral
+    en, act, paused = mc.update(make_cs(main=False), False, False, True)
+    self.assertEqual((en, act, paused), (False, False, False))
+
+
+class TestSpeedLimitAssist(unittest.TestCase):
+  def test_preactive_confirm_ratio_carry_and_ramp(self):
+    from openpilot.apex.sla.shm import MapSpeedSnapshot
+    from openpilot.apex.sla.speed_limit_assist import SpeedLimitAssist
+    from opendbc.car.structs import car
+
+    ButtonType = car.CarState.ButtonEvent.Type
+    sla = SpeedLimitAssist(is_metric=False)
+    sla.enabled = True
+    limit_45 = 45.0 * 0.44704
+    limit_30 = 30.0 * 0.44704
+    now = time.monotonic()
+    snap_45 = MapSpeedSnapshot(valid=True, speed_limit=limit_45, next_speed_limit=0.0, next_distance=0.0, ts=now)
+
+    # Engage at 50 mph in a 45 mph zone -> wait 0.5s guard -> enters preActive
+    for _ in range(15):
+      sla.update(long_enabled=True, v_ego=22.0, a_ego=0.0, v_cruise_kph=50.0 * 1.60934, is_metric=False, map_snap=snap_45, publish=False)
+    self.assertEqual(sla.state, "preActive")
+
+    # Tap decelCruise (down arrow since 50 > 45) -> activates and adopts 50 mph (+11.1%)
+    btn_rel = types.SimpleNamespace(type=ButtonType.decelCruise, pressed=False)
+    sla.observe_buttons([btn_rel])
+    sla.update(long_enabled=True, v_ego=22.0, a_ego=0.0, v_cruise_kph=50.0 * 1.60934, is_metric=False, map_snap=snap_45, publish=False)
+    self.assertIn(sla.state, ("active", "adapting"))
+    self.assertAlmostEqual(sla._ratio, (50.0 - 45.0) / 45.0, delta=0.02)
+
+    # Approaching a 30 mph zone 120 m ahead -> after confirmation (3 frames) + ~0.8 s descent,
+    # predictive ramp walks set speed down past GATE_V_MARGIN (0.5 m/s) & activates gas gate
+    snap_approach = MapSpeedSnapshot(valid=True, speed_limit=limit_45, next_speed_limit=limit_30, next_distance=120.0, ts=time.monotonic())
+    for _ in range(30):
+      sla.update(long_enabled=True, v_ego=22.0, a_ego=0.0, v_cruise_kph=50.0 * 1.60934, is_metric=False, map_snap=snap_approach, publish=False)
+    self.assertLess(sla.v_cruise_target, 50.0 * 0.44704 - 0.6)
+    self.assertTrue(sla.gas_gate_active)
+
+
+class TestHudAndAlerts(unittest.TestCase):
+  def test_follow_line_geometry_and_tint(self):
+    # Test pure functions without requiring a display context
+    fake_rl = types.SimpleNamespace(Color=lambda *a: a, Vector2=lambda *a: a, Rectangle=lambda *a: a)
+    fake_app = types.SimpleNamespace(FontWeight=types.SimpleNamespace(BOLD=1, SEMI_BOLD=2), gui_app=None)
+    fake_tm = types.SimpleNamespace(measure_text_cached=None)
+    with mock.patch.dict(sys.modules, {
+      "raylib_nb": fake_rl,
+      "openpilot.system.ui.lib.application": fake_app,
+      "openpilot.system.ui.lib.text_measure": fake_tm,
+    }):
+      from openpilot.apex.hud.follow_line import follow_line_segment, tint_for
+      pts = np.array([[0.0, 0.0, 0.0], [20.0, 0.0, 0.0], [40.0, 2.0, 0.0]])
+      seg = follow_line_segment(pts, 20.0, half_width=1.5)
+      self.assertIsNotNone(seg)
+      left, right = seg
+      self.assertAlmostEqual(np.linalg.norm(left - right), 3.0, places=4)
+      self.assertEqual(tint_for(30.0, False, 10.0), 0.0)
+      self.assertEqual(tint_for(30.0, True, 35.0), 0.0)
+      self.assertAlmostEqual(tint_for(30.0, True, 22.5), 0.5)
+      self.assertEqual(tint_for(30.0, True, 10.0), 1.0)
+
+  def test_quiet_alerts_never_silence_critical(self):
+    fake_rl = types.SimpleNamespace(Color=lambda *a: a, Vector2=lambda *a: a, Rectangle=lambda *a: a)
+    fake_app = types.SimpleNamespace(FontWeight=types.SimpleNamespace(BOLD=1, SEMI_BOLD=2), gui_app=None)
+    fake_tm = types.SimpleNamespace(measure_text_cached=None)
+    with mock.patch.dict(sys.modules, {
+      "raylib_nb": fake_rl,
+      "openpilot.system.ui.lib.application": fake_app,
+      "openpilot.system.ui.lib.text_measure": fake_tm,
+    }):
+      from openpilot.apex.hud.widgets import is_quiet_alert
+      self.assertTrue(is_quiet_alert("preLaneChangeLeft/warning", status=0))
+      self.assertTrue(is_quiet_alert("personalityChanged/warning", status=0))
+      self.assertFalse(is_quiet_alert("fcw/warning", status=1))
+      self.assertFalse(is_quiet_alert("preLaneChangeLeft/warning", status=2))  # critical never silenced
+
+
+class TestJetlinkShadowUpgrade(unittest.TestCase):
+  def test_adapter_key_storage_without_params_keys_h(self):
+    from openpilot.apex.jetlink import adapter as jl
+    with tempfile.TemporaryDirectory() as td:
+      with mock.patch.object(jl, "JETLINK_STATE_DIR", Path(td)):
+        jl._write_apex_key("JetlinkMode", "1")
+        self.assertEqual(jl._read_apex_key("JetlinkMode"), "1")
+        self.assertTrue(jl.link_on())
+        jl._write_apex_key("JetlinkMode", "0")
+        self.assertFalse(jl.link_on())
+        jl._remove_apex_key("JetlinkMode")
+
+  def test_shadow_upgrade_installs_and_swaps_silently_while_engaged(self):
+    import logging
+    from jetlink.openpilot import joining
+    from openpilot.apex.jetlink import upgrade
+
+    upgrade.install()
+    self.assertTrue(getattr(joining.JoiningModelState, "_apex", False))
+
+    class _FakeModel:
+      def __init__(self, label: str):
+        self.label = label
+        self.chestnut = (label == "big")
+        self.lat_delay = 0.2
+        self.held = False
+        self.behind = ""
+        self.runs = 0
+        self.closed = False
+
+      def prepare(self, bufs, transforms, inputs):
+        pass
+
+      def send(self, block):
+        pass
+
+      def end(self, after_enqueue):
+        self.runs += 1
+        return {"model": self.label}
+
+      def run(self, bufs, transforms, inputs, after_enqueue=None):
+        self.runs += 1
+        return {"model": self.label}
+
+      def close(self):
+        self.closed = True
+
+    small = _FakeModel("small")
+    big = _FakeModel("big")
+    import threading
+    block_connect = threading.Event()
+    progress = types.SimpleNamespace(report=lambda *a, **kw: None, clear=lambda: None)
+    jm = joining.JoiningModelState(
+      small,
+      connect=lambda *a: (block_connect.wait(2.0), None)[1],
+      build=lambda client, spec: big,
+      progress=progress,
+      log=logging.getLogger("test"),
+      in_control=lambda: True,
+    )
+    jm._small_frames = joining.SMALL_WARMUP_FRAMES
+    jm._joined = ("fake-client", "fake-spec")
+    jm._available = True
+
+    # Run shadow warmup for 40 frames while engaged -> small drives, then big silently takes over
+    try:
+      with mock.patch.object(upgrade, "window_ok", return_value=True):
+        for i in range(upgrade.SHADOW_FRAMES + 2):
+          out = jm.run({}, {}, {})
+          if i < upgrade.SHADOW_FRAMES:
+            self.assertEqual(out["model"], "small")
+        self.assertTrue(jm.chestnut)
+        self.assertEqual(jm.handovers, 1)
+        out_after = jm.run({}, {}, {})
+        self.assertEqual(out_after["model"], "big")
+    finally:
+      block_connect.set()
+      jm.close()
+
+
+class TestWebServerAndDrives(unittest.TestCase):
+  def test_http_endpoints_and_drive_save(self):
+    from openpilot.apex.web import webserver
+
+    async def _run():
+      with tempfile.TemporaryDirectory() as td:
+        seg = Path(td) / "2026-12-16--12-00-00--0"
+        seg.mkdir()
+        (seg / "qcamera.ts").write_bytes(b"fake-ts-data")
+        with mock.patch.object(webserver, "DATA_ROOT", td):
+          server = await asyncio.start_server(webserver._handle_client, "127.0.0.1", 0)
+          port = server.sockets[0].getsockname()[1]
+
+          async def req(method: str, path: str, body: bytes = b""):
+            r, w = await asyncio.open_connection("127.0.0.1", port)
+            hdr = f"{method} {path} HTTP/1.1\r\nHost: localhost\r\nContent-Length: {len(body)}\r\n\r\n"
+            w.write(hdr.encode() + body)
+            await w.drain()
+            raw = await r.read()
+            w.close()
+            await w.wait_closed()
+            head, _, payload = raw.partition(b"\r\n\r\n")
+            status = int(head.splitlines()[0].split()[1])
+            return status, payload
+
+          try:
+            st, b = await req("GET", "/api/version")
+            self.assertEqual(st, 200)
+            self.assertIn("Apex", json.loads(b)["version"])
+
+            st, b = await req("POST", "/api/diagnostics")
+            self.assertEqual(st, 200)
+            diag = json.loads(b)
+            self.assertTrue(diag["ok"], diag["checks"])
+
+            st, b = await req("GET", "/api/drives")
+            self.assertEqual(st, 200)
+            self.assertEqual(len(json.loads(b)["drives"]), 1)
+
+            st, b = await req("GET", "/api/drives/2026-12-16--12-00-00/hls.m3u8")
+            self.assertEqual(st, 200)
+            self.assertIn(b"qcamera.ts", b)
+
+            st, _ = await req("POST", "/api/drives/2026-12-16--12-00-00/saved", b'{"saved":true}')
+            self.assertEqual(st, 200)
+            # Saved drive cannot be deleted
+            st, _ = await req("DELETE", "/api/drives/2026-12-16--12-00-00")
+            self.assertEqual(st, 409)
+          finally:
+            server.close()
+            await server.wait_closed()
+
+    asyncio.run(_run())
+
+
+class TestK5AndPrebuiltArtifacts(unittest.TestCase):
+  def test_k5_mando_radar_and_artifacts(self):
+    from opendbc.car.hyundai.values import CAR, HyundaiFlags
+    self.assertTrue(bool(CAR.KIA_K5_2021.config.flags & HyundaiFlags.MANDO_RADAR))
+    self.assertTrue((REPO / "prebuilt").exists())
+    self.assertTrue((REPO / "panda/board/obj/panda_h7.bin.signed").exists())
+    self.assertIn("DEBUG", (REPO / "panda/board/obj/version").read_text())
+
+
+if __name__ == "__main__":
+  unittest.main()

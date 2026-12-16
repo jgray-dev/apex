@@ -3,6 +3,7 @@ import raylib_nb as rl
 from dataclasses import dataclass
 from openpilot.cereal import messaging, log
 from opendbc.car.structs import car
+from openpilot.apex.hud import is_quiet_alert
 from openpilot.selfdrive.ui.ui_state import ui_state
 from openpilot.common.hardware import COMMA_HARDWARE
 from openpilot.system.ui.lib.application import gui_app, FontWeight, TextAlignment, TextAlignmentVertical
@@ -120,7 +121,7 @@ class AlertRenderer(Widget):
 
   def _render(self, rect: rl.Rectangle):
     alert = get_alert(ui_state.sm)
-    if not alert:
+    if not alert or is_quiet_alert(alert.alert_type, alert.status):  # apex: UI peace updates
       return
 
     alert_rect = self._get_alert_rect(rect, alert.size)

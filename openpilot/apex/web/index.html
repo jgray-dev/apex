@@ -1,0 +1,867 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8"/>
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover"/>
+<meta name="color-scheme" content="dark"/>
+<title>Apex</title>
+
+<!--
+  Apex 1.0 — the device dashboard.
+
+  DESIGN NOTES, because the choices here are constrained rather than free:
+
+  * PASTELS THAT KEEP THE CAR'S SEMANTICS. The onroad HUD's tokens are
+    saturated because they have to survive a sunlit windscreen; a phone in a
+    dark car does not, and the same values read as neon here. So the ROLES are
+    the HUD's — green engaged, cyan lateral, amber longitudinal, red stop — and
+    the VALUES are lightened, desaturated versions of them: mint, sky, apricot,
+    rose. A driver still learns one green and one red.
+    A FIFTH HUE, LILAC, IS RESERVED FOR BOOKMARKS and does nothing else. A
+    bookmark tick has to be findable on top of any of the four authority
+    colours, so it cannot be one of them.
+    Every accent was checked against the ground rather than eyeballed: the
+    lowest is rose at 9.8:1 and the highest text at 15.8:1.
+  * NO WEBFONTS. This page is served by the car over the local network and
+    there is no guarantee the browser can reach a font CDN — a @font-face that
+    silently falls back is worse than a system stack chosen on purpose. Numbers
+    are monospace with `tabular-nums` throughout so telemetry does not jitter
+    as digits change.
+  * COMMITTED TO DARK. This is an instrument read at night, sitting in a car,
+    next to a screen that is already dark. Every colour is painted explicitly
+    so nothing borrows a host background.
+  * THE RIBBON IS A CANVAS, NOT DOM. An hour of drive is 3600 buckets; that is
+    3600 elements and a layout pass the phone cannot afford. One canvas, one
+    paint per change, redrawn on resize.
+-->
+<link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/xterm@5.3.0/css/xterm.css"/>
+<style>
+:root{
+  --ink:#0E1116; --panel:#161B23; --raise:#1E242E; --line:#2A313D;
+  --text:#E7EBF1; --dim:#99A4B4; --faint:#667287;
+  --live:#8FE3B8; --lat:#93D4F5; --warn:#F6C795; --halt:#F3A7A7; --mark:#C6B4F2;
+  --on-live:#0B2318;
+  --auth-manual:#4E596B; --auth-lat:#93D4F5; --auth-long:#F6C795; --auth-full:#8FE3B8;
+  --r-s:6px; --r-m:10px; --r-l:16px;
+  --mono:ui-monospace,SFMono-Regular,"SF Mono",Menlo,Consolas,monospace;
+  --sans:system-ui,-apple-system,"Segoe UI",Roboto,Helvetica,Arial,sans-serif;
+  --rail:236px;
+}
+*{box-sizing:border-box}
+html,body{margin:0;height:100%}
+body{
+  background:var(--ink); color:var(--text); font-family:var(--sans);
+  font-size:15px; line-height:1.5; -webkit-font-smoothing:antialiased;
+  overflow:hidden;
+}
+button,input,select{font:inherit;color:inherit}
+:focus-visible{outline:2px solid var(--live);outline-offset:2px;border-radius:var(--r-s)}
+.num{font-family:var(--mono);font-variant-numeric:tabular-nums}
+.lbl{font-size:11px;letter-spacing:.09em;text-transform:uppercase;color:var(--faint);font-weight:600}
+
+/* ── shell ─────────────────────────────────────────────────────────────── */
+#app{display:flex;height:100%}
+#rail{
+  width:var(--rail);flex:0 0 var(--rail);background:var(--panel);
+  border-right:1px solid var(--line);display:flex;flex-direction:column;
+  padding:20px 14px;gap:4px;
+}
+#brand{display:flex;align-items:baseline;gap:8px;padding:6px 10px 18px}
+#brand b{font-size:19px;letter-spacing:-.02em}
+#brand span{font-family:var(--mono);font-size:12px;color:var(--live)}
+.navbtn{
+  display:flex;align-items:center;gap:11px;padding:10px 12px;border:0;
+  background:transparent;border-radius:var(--r-m);cursor:pointer;
+  color:var(--dim);text-align:left;width:100%;font-weight:500;
+}
+.navbtn:hover{background:var(--raise);color:var(--text)}
+.navbtn[aria-current="page"]{background:var(--raise);color:var(--text)}
+.navbtn[aria-current="page"] .dot{background:var(--live)}
+.dot{width:7px;height:7px;border-radius:50%;background:var(--faint);flex:0 0 7px}
+#railfoot{margin-top:auto;padding:12px 12px 0;border-top:1px solid var(--line)}
+#railfoot .row{display:flex;justify-content:space-between;font-size:12px;color:var(--dim);padding:3px 0}
+
+#main{flex:1;min-width:0;overflow-y:auto;overflow-x:hidden;-webkit-overflow-scrolling:touch}
+.page{display:none;padding:28px 32px 64px;max-width:1180px;margin:0 auto}
+.page.on{display:block}
+h1{font-size:26px;letter-spacing:-.02em;margin:0 0 4px;font-weight:650}
+h1+.sub{color:var(--dim);margin:0 0 26px;font-size:14px}
+h2{font-size:13px;letter-spacing:.08em;text-transform:uppercase;color:var(--faint);
+   margin:30px 0 12px;font-weight:650}
+
+.card{background:var(--panel);border:1px solid var(--line);border-radius:var(--r-l);padding:20px}
+.grid{display:grid;gap:14px}
+.g3{grid-template-columns:repeat(auto-fit,minmax(210px,1fr))}
+.g4{grid-template-columns:repeat(auto-fit,minmax(150px,1fr))}
+
+.stat .lbl{margin-bottom:7px}
+.stat .v{font-family:var(--mono);font-variant-numeric:tabular-nums;font-size:27px;
+         letter-spacing:-.02em;line-height:1.1}
+.stat .u{font-size:13px;color:var(--dim);margin-left:3px}
+.ok{color:var(--live)} .warn{color:var(--warn)} .bad{color:var(--halt)} .mut{color:var(--dim)}
+
+.btn{
+  display:inline-flex;align-items:center;justify-content:center;gap:8px;
+  padding:10px 16px;border-radius:var(--r-m);border:1px solid var(--line);
+  background:var(--raise);cursor:pointer;font-weight:550;font-size:14px;
+  transition:border-color .12s,background .12s;
+}
+.btn:hover{border-color:var(--faint)}
+.btn:disabled{opacity:.42;cursor:not-allowed}
+.btn.p{background:var(--live);color:var(--on-live);border-color:transparent}
+.btn.p:hover{filter:brightness(1.08)}
+.btn.d{color:var(--halt);border-color:#3E2B30}
+.btn.d:hover{background:#2B1D21;border-color:var(--halt)}
+.btn.sm{padding:6px 11px;font-size:13px}
+.btnrow{display:flex;gap:10px;flex-wrap:wrap}
+
+/* ── meter ─────────────────────────────────────────────────────────────── */
+.meter{height:7px;border-radius:99px;background:#0A0D11;overflow:hidden;margin-top:10px;display:flex}
+.meter i{display:block;height:100%}
+
+/* ── drives ────────────────────────────────────────────────────────────── */
+#toolbar{display:flex;gap:10px;align-items:center;flex-wrap:wrap;margin-bottom:16px}
+#q{flex:1;min-width:180px;padding:9px 13px;border-radius:var(--r-m);
+   border:1px solid var(--line);background:var(--panel)}
+#q::placeholder{color:var(--faint)}
+select{padding:9px 11px;border-radius:var(--r-m);border:1px solid var(--line);background:var(--panel)}
+
+.drive{
+  display:flex;align-items:center;gap:16px;padding:14px 16px;background:var(--panel);
+  border:1px solid var(--line);border-radius:var(--r-m);margin-bottom:9px;cursor:pointer;
+  transition:border-color .12s;
+}
+.drive:hover{border-color:var(--faint)}
+.drive .when{flex:1;min-width:0}
+.drive-open{background:none;border:0;color:inherit;text-align:left;cursor:pointer;padding:0;font:inherit}
+.drive .when b{display:block;font-size:15px;font-weight:600}
+.drive .when small{color:var(--dim);font-size:12.5px;font-family:var(--mono)}
+.drive .meta{display:flex;gap:18px;align-items:center;flex:0 0 auto}
+.drive .meta div{text-align:right}
+.pill{display:inline-block;padding:2px 8px;border-radius:99px;font-size:11px;
+      background:var(--raise);color:var(--dim);border:1px solid var(--line);margin-left:5px}
+
+/* ── playback ──────────────────────────────────────────────────────────── */
+#pbTop{display:flex;align-items:center;gap:12px;margin-bottom:16px;flex-wrap:wrap}
+#pbTop h1{margin:0}
+video{width:100%;background:#000;border-radius:var(--r-m);display:block;aspect-ratio:526/330}
+#novid{
+  aspect-ratio:526/330;display:none;align-items:center;justify-content:center;
+  background:#000;border-radius:var(--r-m);color:var(--dim);text-align:center;padding:26px;font-size:14px;
+}
+#ribbonWrap{margin-top:14px;position:relative}
+#ribbon{width:100%;height:112px;display:block;border-radius:var(--r-m);
+        background:var(--panel);border:1px solid var(--line);cursor:crosshair;touch-action:none}
+#tip{
+  position:absolute;pointer-events:none;background:#080B10;border:1px solid var(--line);
+  border-radius:var(--r-s);padding:7px 10px;font-family:var(--mono);font-size:11.5px;
+  white-space:pre;opacity:0;transition:opacity .1s;z-index:5;
+}
+.legend{display:flex;gap:16px;flex-wrap:wrap;margin-top:11px;font-size:12px;color:var(--dim)}
+.legend span{display:flex;align-items:center;gap:6px}
+.legend i{width:11px;height:11px;border-radius:3px;display:block}
+
+/* ── terminal + verify ─────────────────────────────────────────────────── */
+#term{height:min(62vh,560px);background:#0A0D11;border:1px solid var(--line);
+      border-radius:var(--r-m);padding:10px}
+.chk{display:flex;gap:12px;padding:12px 0;border-bottom:1px solid var(--line);align-items:flex-start}
+.chk:last-child{border-bottom:0}
+.tag{flex:0 0 62px;text-align:center;padding:2px 0;border-radius:var(--r-s);
+     font-size:10.5px;font-weight:700;letter-spacing:.06em}
+.tag.pass{background:#16291F;color:var(--live)} .tag.fail{background:#2C1B1F;color:var(--halt)}
+.tag.warn{background:#2C2519;color:var(--warn)} .tag.info{background:var(--raise);color:var(--dim)}
+pre{font-family:var(--mono);font-size:12px;white-space:pre-wrap;word-break:break-all;
+    margin:5px 0 0;color:var(--dim);max-height:150px;overflow:auto}
+
+/* ── modal + toast ─────────────────────────────────────────────────────── */
+#veil{position:fixed;inset:0;background:#0A0D11D9;display:none;align-items:center;
+      justify-content:center;padding:20px;z-index:40}
+#veil.on{display:flex}
+#modal{background:var(--panel);border:1px solid var(--line);border-radius:var(--r-l);
+       padding:24px;max-width:520px;width:100%;max-height:82vh;overflow:auto}
+#modal h3{margin:0 0 8px;font-size:18px}
+#modal p{color:var(--dim);margin:0 0 18px;font-size:14px}
+#brlist{max-height:44vh;overflow:auto;margin:0 0 18px;border:1px solid var(--line);
+        border-radius:var(--r-m)}
+.br{padding:11px 14px;cursor:pointer;border-bottom:1px solid var(--line);font-family:var(--mono);font-size:13px}
+.br:last-child{border-bottom:0}
+.br:hover{background:var(--raise)}
+.br[aria-selected="true"]{background:var(--raise);box-shadow:inset 3px 0 0 var(--live)}
+.br small{display:block;font-family:var(--sans);color:var(--faint);font-size:11px;margin-top:2px}
+.br.showall{font-family:var(--sans);color:var(--live);text-align:center}
+#toast{position:fixed;left:50%;bottom:26px;transform:translate(-50%,90px);
+       background:var(--raise);border:1px solid var(--line);border-radius:var(--r-m);
+       padding:11px 18px;z-index:60;transition:transform .22s;font-size:14px;max-width:90vw}
+#toast.on{transform:translate(-50%,0)}
+.empty{text-align:center;color:var(--faint);padding:52px 20px}
+
+@media (max-width:760px){
+  :root{--rail:0}
+  #app{flex-direction:column-reverse}
+  #rail{width:auto;flex:0 0 auto;flex-direction:row;border-right:0;border-top:1px solid var(--line);
+        padding:6px 6px calc(6px + env(safe-area-inset-bottom));gap:2px;overflow-x:auto}
+  #brand,#railfoot{display:none}
+  .navbtn{flex-direction:column;gap:4px;font-size:11px;padding:8px 4px;min-width:66px;justify-content:center}
+  .page{padding:20px 16px 40px}
+  h1{font-size:22px}
+  .drive{flex-wrap:wrap;gap:10px}
+  .drive .meta{width:100%;justify-content:space-between}
+}
+@media (prefers-reduced-motion:reduce){*{transition:none!important}}
+</style>
+</head>
+<body>
+<div id="app">
+  <nav id="rail">
+    <div id="brand"><b>Apex</b><span id="ver">—</span></div>
+    <button class="navbtn" data-go="overview" aria-current="page"><i class="dot"></i>Overview</button>
+    <button class="navbtn" data-go="drives"><i class="dot"></i>Drives</button>
+    <button class="navbtn" data-go="terminal"><i class="dot"></i>Terminal</button>
+    <button class="navbtn" data-go="verify"><i class="dot"></i>Verify</button>
+    <div id="railfoot">
+      <div class="row"><span>Branch</span><span class="num" id="fBranch">—</span></div>
+      <div class="row"><span>Free</span><span class="num" id="fFree">—</span></div>
+      <div class="row"><span>Drives</span><span class="num" id="fDrives">—</span></div>
+    </div>
+  </nav>
+
+  <main id="main">
+    <!-- OVERVIEW -->
+    <section class="page on" id="p-overview">
+      <h1>Device</h1>
+      <p class="sub">Everything about this car, in one place.</p>
+      <div class="grid g4">
+        <div class="card stat"><div class="lbl">Version</div><div class="v" id="sVer">—</div></div>
+        <div class="card stat"><div class="lbl">Branch</div><div class="v" id="sBranch" style="font-size:17px">—</div></div>
+        <div class="card stat"><div class="lbl">Drives</div><div class="v" id="sDrives">—</div></div>
+        <div class="card stat"><div class="lbl">Free space</div><div class="v" id="sFree">—</div></div>
+      </div>
+
+      <h2>Storage</h2>
+      <div class="card">
+        <div style="display:flex;justify-content:space-between;font-size:13px;color:var(--dim)">
+          <span>Recordings <b class="num" id="stDrives" style="color:var(--text)">—</b></span>
+          <span>Other <b class="num" id="stOther" style="color:var(--text)">—</b></span>
+          <span>Free <b class="num" id="stFree" style="color:var(--text)">—</b></span>
+        </div>
+        <div class="meter">
+          <i id="mDrives" style="background:var(--lat)"></i>
+          <i id="mOther" style="background:var(--faint)"></i>
+        </div>
+      </div>
+
+      <h2>Actions</h2>
+      <div class="card btnrow">
+        <button class="btn p" id="bFlash">Flash a branch</button>
+        <button class="btn" id="bMaps">Update maps</button>
+        <button class="btn" id="bRestart">Restart openpilot</button>
+        <button class="btn d" id="bReboot">Reboot device</button>
+      </div>
+    </section>
+
+    <!-- DRIVES -->
+    <section class="page" id="p-drives">
+      <h1>Drives</h1>
+      <p class="sub">Recorded on this device. Saved drives are protected from automatic cleanup.</p>
+      <p class="sub">Downloads remain available while recording. Active files include data written so far.</p>
+      <p class="sub" id="retentionPolicy">Loading cleanup policy…</p>
+      <p class="sub" id="savedStorage"></p>
+      <div id="toolbar">
+        <input id="q" placeholder="Filter by date…" autocomplete="off"/>
+        <select id="sortBy">
+          <option value="new">Newest first</option>
+          <option value="old">Oldest first</option>
+          <option value="big">Largest first</option>
+          <option value="long">Longest first</option>
+        </select>
+        <select id="showBy" aria-label="Show drives">
+          <option value="all">All drives</option>
+          <option value="saved">Saved drives</option>
+          <option value="unsaved">Unsaved drives</option>
+        </select>
+        <button class="btn sm" id="bRefresh">Refresh</button>
+      </div>
+      <div id="driveList"><div class="empty">Loading…</div></div>
+    </section>
+
+    <!-- PLAYBACK -->
+    <section class="page" id="p-play">
+      <div id="pbTop">
+        <button class="btn sm" id="bBack">← Drives</button>
+        <h1 id="pbTitle" style="font-size:19px">—</h1>
+        <div style="flex:1"></div>
+        <select id="camSel"></select>
+        <button class="btn sm" id="bDlVid">Video</button>
+        <button class="btn sm" id="bDlData">Data</button>
+        <button class="btn sm" id="bDlAll">All</button>
+        <button class="btn sm" id="bSave" disabled>Save drive</button>
+        <button class="btn sm d" id="bDel">Delete</button>
+      </div>
+      <video id="vid" controls playsinline preload="metadata"></video>
+      <div id="novid"></div>
+      <div id="ribbonWrap">
+        <canvas id="ribbon"></canvas>
+        <div id="tip"></div>
+      </div>
+      <div class="legend">
+        <span><i style="background:var(--auth-full)"></i>Full openpilot</span>
+        <span><i style="background:var(--auth-lat)"></i>Lateral only</span>
+        <span><i style="background:var(--auth-long)"></i>Longitudinal only</span>
+        <span><i style="background:var(--auth-manual)"></i>Manual</span>
+        <span><i style="background:var(--mark)"></i>Bookmark</span>
+        <span id="pbPending" class="mut"></span>
+      </div>
+      <div class="grid g4" style="margin-top:18px">
+        <div class="card stat"><div class="lbl">At playhead</div><div class="v" id="kSpeed">—<span class="u">mph</span></div></div>
+        <div class="card stat"><div class="lbl">Accel</div><div class="v" id="kAccel">—<span class="u">m/s²</span></div></div>
+        <div class="card stat"><div class="lbl">Lead gap</div><div class="v" id="kLead">—<span class="u">m</span></div></div>
+        <div class="card stat"><div class="lbl">Control</div><div class="v" id="kAuth" style="font-size:17px">—</div></div>
+      </div>
+      <div class="grid g4" style="margin-top:14px">
+        <div class="card stat"><div class="lbl">Duration</div><div class="v" id="kDur">—</div></div>
+        <div class="card stat"><div class="lbl">Distance</div><div class="v" id="kDist">—<span class="u">mi</span></div></div>
+        <div class="card stat"><div class="lbl">Bookmarks</div><div class="v" id="kMarks">—</div></div>
+        <div class="card stat"><div class="lbl">Size</div><div class="v" id="kSize">—</div></div>
+      </div>
+    </section>
+
+    <!-- TERMINAL -->
+    <section class="page" id="p-terminal">
+      <h1>Terminal</h1>
+      <p class="sub">A real shell on the device, over your local network.</p>
+      <div id="term"></div>
+    </section>
+
+    <!-- VERIFY -->
+    <section class="page" id="p-verify">
+      <h1>Verify</h1>
+      <p class="sub">Read-only checks that the running code is what you think it is.</p>
+      <div class="btnrow" style="margin-bottom:16px">
+        <button class="btn p" id="bRun">Run checks</button>
+        <button class="btn" id="bCopy">Copy report</button>
+      </div>
+      <div class="card" id="checks"><div class="empty">Not run yet.</div></div>
+    </section>
+  </main>
+</div>
+
+<div id="veil"><div id="modal"></div></div>
+<div id="toast"></div>
+
+<script src="https://cdn.jsdelivr.net/npm/xterm@5.3.0/lib/xterm.js"></script>
+<script src="https://cdn.jsdelivr.net/npm/xterm-addon-fit@0.8.0/lib/xterm-addon-fit.js"></script>
+<script src="https://cdn.jsdelivr.net/npm/hls.js@1.5.13/dist/hls.min.js"></script>
+<script>
+"use strict";
+const $ = s => document.querySelector(s);
+const $$ = s => [...document.querySelectorAll(s)];
+const css = n => getComputedStyle(document.documentElement).getPropertyValue(n).trim();
+
+const MS = 2.2369362920544; // m/s -> mph
+const bytes = b => { if(!b) return "0 B"; const u=["B","KB","MB","GB","TB"];
+  const i=Math.min(Math.floor(Math.log(b)/Math.log(1024)),4);
+  return (b/Math.pow(1024,i)).toFixed(i?1:0)+" "+u[i]; };
+const clock = s => { s=Math.max(0,Math.round(s)); const h=Math.floor(s/3600),m=Math.floor(s%3600/60);
+  return h ? `${h}:${String(m).padStart(2,"0")}:${String(s%60).padStart(2,"0")}`
+           : `${m}:${String(s%60).padStart(2,"0")}`; };
+
+let toastT;
+function toast(msg){ const t=$("#toast"); t.textContent=msg; t.classList.add("on");
+  clearTimeout(toastT); toastT=setTimeout(()=>t.classList.remove("on"),3400); }
+
+async function api(path, opts){
+  const r = await fetch(path, opts);
+  if(!r.ok) throw new Error((await r.text()) || r.statusText);
+  return r.headers.get("content-type")?.includes("json") ? r.json() : r.text();
+}
+
+/* ── navigation ───────────────────────────────────────────────────────── */
+function go(name){
+  $$(".page").forEach(p => p.classList.toggle("on", p.id === "p-"+name));
+  $$(".navbtn").forEach(b => b.setAttribute("aria-current", b.dataset.go===name ? "page":"false"));
+  $("#main").scrollTop = 0;
+  if(name === "terminal") setTimeout(fitTerm, 60);
+  if(name === "drives") loadDrives();
+}
+$$(".navbtn").forEach(b => b.onclick = () => go(b.dataset.go));
+
+/* ── overview ─────────────────────────────────────────────────────────── */
+async function loadOverview(){
+  try{
+    const v = await api("/api/version");
+    $("#ver").textContent = v.version || "?";
+    $("#sVer").textContent = v.version || "?";
+    $("#sVer").className = "v " + (v.version === v.expected ? "ok" : "warn");
+    $("#sBranch").textContent = v.branch || "?";
+    $("#fBranch").textContent = v.branch || "?";
+  }catch{ /* offline is a state, not an error worth shouting about */ }
+  try{
+    const s = await api("/api/storage");
+    const pct = t => s.total ? (100*t/s.total).toFixed(1)+"%" : "0%";
+    $("#sFree").textContent = bytes(s.free);
+    $("#fFree").textContent = bytes(s.free);
+    $("#stDrives").textContent = bytes(s.drives);
+    $("#stOther").textContent = bytes(Math.max(0, s.used - s.drives));
+    $("#stFree").textContent  = bytes(s.free);
+    $("#mDrives").style.width = pct(s.drives);
+    $("#mOther").style.width  = pct(Math.max(0, s.used - s.drives));
+  }catch{}
+}
+
+/* ── drives ───────────────────────────────────────────────────────────── */
+let DRIVES = [], EMPTY_WHY = null;
+const SAVING = new Set();
+async function loadDrives(){
+  $("#driveList").innerHTML = '<div class="empty">Loading…</div>';
+  try{
+    const d = await api("/api/drives");
+    DRIVES = d.drives;
+    EMPTY_WHY = d.status || null;
+    const s = d.storage;
+    $("#retentionPolicy").textContent = `Cleanup checks every ${s.cleanup_interval || 60} seconds. Unsaved drives expire after ${s.retention_days || 7} days, or sooner when space is low. The latest drive is kept until space is needed. Saved drives stay until you unsave them.`;
+    $("#savedStorage").textContent = `Saved recordings: ${bytes(s.saved_bytes)}.` +
+      (s.saved_bytes && (s.free < 5*1024**3 || s.free < s.total*.1) ? " Storage is low. Download and unsave drives you no longer need; saved drives will not be removed automatically." : "");
+    $("#sDrives").textContent = DRIVES.length;
+    $("#fDrives").textContent = DRIVES.length;
+    render();
+  }catch(e){ $("#driveList").innerHTML = `<div class="empty">Could not read drives.<br>${e.message}</div>`; }
+}
+$("#bRefresh").onclick = () => loadDrives(true);
+$("#q").oninput = render;
+$("#sortBy").onchange = render;
+$("#showBy").onchange = render;
+setInterval(() => {
+  if(!document.hidden && $("#p-drives").classList.contains("on") && !SAVING.size) loadDrives(true);
+}, 60000);
+
+function render(){
+  const q = $("#q").value.trim().toLowerCase();
+  const key = $("#sortBy").value;
+  const show = $("#showBy").value;
+  let rows = DRIVES.filter(d => (!q || label(d).toLowerCase().includes(q)) &&
+    (show === "all" || (show === "saved" ? d.saved : !d.saved)));
+  const t = d => d.started_at || d.mtime || 0;
+  rows.sort((a,b) => key==="old" ? t(a)-t(b) : key==="big" ? b.bytes-a.bytes
+                   : key==="long" ? b.n_segments-a.n_segments : t(b)-t(a));
+  if(!rows.length){ $("#driveList").innerHTML = show !== "all" && DRIVES.length ? '<div class="empty">No matching drives.</div>' : emptyState(q); return; }
+  $("#driveList").innerHTML = rows.map(d => `
+    <div class="drive" data-r="${encodeURIComponent(d.route)}">
+      <button class="when drive-open" aria-label="Play drive ${label(d)}">
+        <b>${label(d)}</b>
+        <small>${d.route}</small>
+      </button>
+      <div class="meta">
+        <div><div class="lbl">Length</div><div class="num">${clock(d.duration_est)}</div></div>
+        <div><div class="lbl">Size</div><div class="num">${bytes(d.bytes)}</div></div>
+        <div><div class="lbl">Cameras</div><div class="num">${d.cameras.length||"—"}</div></div>
+        <div>${d.has_timeline ? '<span class="pill">indexed</span>' : ""}</div>
+        <button class="btn sm save-drive" aria-pressed="${!!d.saved}" ${SAVING.has(d.route)?"disabled":""}>${d.saved ? "Saved · Unsave" : "Save drive"}</button>
+      </div>
+    </div>`).join("");
+  $$("#driveList .drive").forEach(el => {
+    const open = () => openDrive(decodeURIComponent(el.dataset.r));
+    el.onclick = open;
+    el.querySelector(".save-drive").onclick = e => {
+      e.stopPropagation();
+      const route = decodeURIComponent(el.dataset.r);
+      const d = DRIVES.find(d => d.route === route);
+      if(d) saveDrive(route, !d.saved);
+    };
+  });
+}
+/* AN EMPTY LIST HAS FOUR CAUSES AND THEY LOOK IDENTICAL. Say which one, with
+   the next step, rather than showing the same shrug for a filter that matched
+   nothing and a directory the server cannot read. */
+function emptyState(q){
+  if(q) return '<div class="empty">No drives match “'+q+'”.</div>';
+  const s = EMPTY_WHY;
+  if(s && s.error)
+    return `<div class="empty"><b>${s.error}</b><br><br>
+      <span class="num">${s.root}</span><br>
+      ${s.entries} entries, ${s.segments} recognised as segments.</div>`;
+  return `<div class="empty"><b>No recordings on the device yet.</b><br><br>
+    Drives appear here after you drive. Unsaved recordings are managed by the cleanup policy above.</div>`;
+}
+function label(d){
+  const t = d.started_at || d.mtime;
+  if(!t) return d.route;
+  return new Date(t*1000).toLocaleString(undefined,
+    {weekday:"short",month:"short",day:"numeric",hour:"numeric",minute:"2-digit"});
+}
+
+/* ── playback ─────────────────────────────────────────────────────────── */
+let PB = null, hls = null, poll = null;
+
+async function openDrive(route){
+  if(poll){ clearTimeout(poll); poll = null; }
+  const meta = DRIVES.find(d => d.route === route) || {};
+  PB = { route, tl:null, dur:0, cams:[], saved:!!meta.saved, loaded:false };
+  updateSaveButton();
+  $("#pbTitle").textContent = label(meta.route ? meta : {route});
+  $("#kSize").textContent = bytes(meta.bytes || 0);
+  ["#kSpeed","#kAccel","#kLead","#kAuth","#kDur","#kDist","#kMarks"].forEach(s => {
+    const el = $(s); el.childNodes[0].nodeValue = "—";
+  });
+  $("#pbPending").textContent = "";
+  go("play");
+
+  try{
+    const det = await api(`/api/drives/${encodeURIComponent(route)}`);
+    if(!PB || PB.route !== route) return;
+    PB.saved = det.saved;
+    PB.loaded = true;
+    updateSaveButton();
+    PB.cams = det.cameras;
+    $("#camSel").innerHTML = det.cameras.map(c =>
+      `<option value="${c.key}" ${c.playable?"":"disabled"}>${c.label}${c.playable?"":" — download only"}</option>`
+    ).join("") || "<option>No video</option>";
+  }catch(e){ toast("Could not load drive: " + e.message); }
+
+  if(!PB || PB.route !== route) return;
+
+  attachVideo(route);
+  loadTimeline(route);
+  drawRibbon();
+}
+
+function attachVideo(route){
+  const v = $("#vid"), no = $("#novid");
+  const src = `/api/drives/${encodeURIComponent(route)}/hls.m3u8`;
+  if(hls){ hls.destroy(); hls = null; }
+  v.style.display = "block"; no.style.display = "none";
+
+  // NOTHING IS TRANSCODED. loggerd already writes one-minute H.264 MPEG-TS
+  // segments, which is exactly an HLS media segment, so the server hands the
+  // browser a text playlist over the files it already has.
+  if(window.Hls && Hls.isSupported()){
+    hls = new Hls({ maxBufferLength:30, maxMaxBufferLength:60, backBufferLength:30 });
+    hls.loadSource(src); hls.attachMedia(v);
+    hls.on(Hls.Events.ERROR,(_,d)=>{ if(d.fatal) showNoVideo("This drive has no playable video."); });
+  } else if(v.canPlayType("application/vnd.apple.mpegurl")){
+    v.src = src;              // Safari and iOS play HLS natively
+    v.onerror = () => showNoVideo("This drive has no playable video.");
+  } else {
+    showNoVideo("Your browser can't play HLS and hls.js didn't load. The drive is still downloadable, and the timeline below works.");
+  }
+  v.ontimeupdate = () => { drawRibbon(); readout(v.currentTime); };
+}
+function showNoVideo(msg){
+  $("#vid").style.display = "none";
+  const n = $("#novid"); n.style.display = "flex"; n.textContent = msg;
+}
+
+async function loadTimeline(route){
+  try{
+    const tl = await api(`/api/drives/${encodeURIComponent(route)}/timeline`);
+    if(!PB || PB.route !== route) return;          // the user moved on
+    PB.tl = tl;
+    PB.dur = tl.duration_s || 0;
+    $("#kDur").childNodes[0].nodeValue = clock(PB.dur);
+    $("#kDist").childNodes[0].nodeValue = (tl.distance_m/1609.34).toFixed(1);
+    $("#kMarks").childNodes[0].nodeValue = tl.marks.length;
+    drawRibbon(); readout($("#vid").currentTime || 0);
+
+    // The server parses a bounded number of segments per request so a first
+    // visit to a long drive cannot occupy the CPU. Ask again for the rest.
+    if(tl.pending && tl.pending.length){
+      $("#pbPending").textContent = `indexing ${tl.pending.length} more segment${tl.pending.length>1?"s":""}…`;
+      poll = setTimeout(() => loadTimeline(route), 900);
+    } else {
+      $("#pbPending").textContent = "";
+    }
+  }catch(e){ $("#pbPending").textContent = "no timeline for this drive"; }
+}
+
+/* THE RIBBON. One canvas: an authority band, a speed trace, an accel trace,
+   bookmark ticks and the playhead. Drawn from a typed row array rather than
+   DOM nodes because an hour of drive is 3600 buckets. */
+const AUTH_COL = () => [css("--auth-manual"), css("--auth-lat"), css("--auth-long"), css("--auth-full")];
+function drawRibbon(){
+  const c = $("#ribbon"); if(!c) return;
+  const dpr = Math.min(window.devicePixelRatio || 1, 2);
+  const w = c.clientWidth, h = c.clientHeight;
+  if(!w || !h) return;
+  if(c.width !== w*dpr || c.height !== h*dpr){ c.width = w*dpr; c.height = h*dpr; }
+  const g = c.getContext("2d");
+  g.setTransform(dpr,0,0,dpr,0,0);
+  g.clearRect(0,0,w,h);
+
+  const tl = PB && PB.tl, dur = (PB && PB.dur) || 0;
+  if(!tl || !tl.rows.length || !dur){
+    g.fillStyle = css("--faint"); g.font = "12px "+css("--sans");
+    g.textAlign = "center"; g.fillText("no timeline yet", w/2, h/2);
+    return;
+  }
+  const BAND = 26, PAD_T = 16, TRACE_H = h - BAND - PAD_T - 8;
+  const x = t => (t/dur)*w;
+  const cols = AUTH_COL();
+
+  // authority band — one rect per contiguous run, not per bucket
+  let run = tl.rows[0][1], start = tl.rows[0][0];
+  const flush = (endT) => {
+    g.fillStyle = cols[run] || cols[0];
+    g.fillRect(x(start), PAD_T, Math.max(1, x(endT+1)-x(start)), BAND);
+  };
+  for(const r of tl.rows){
+    if(r[1] !== run){ flush(r[0]-1); run = r[1]; start = r[0]; }
+  }
+  flush(tl.rows[tl.rows.length-1][0]);
+
+  // speed + accel traces
+  const vMax = Math.max(1, ...tl.rows.map(r => r[3]));
+  const yTop = PAD_T + BAND + 8;
+  const trace = (idx, colour, scale, base) => {
+    g.beginPath(); g.strokeStyle = colour; g.lineWidth = 1.4; g.lineJoin = "round";
+    tl.rows.forEach((r,i) => {
+      const px = x(r[0]), py = base - scale(r[idx]);
+      i ? g.lineTo(px,py) : g.moveTo(px,py);
+    });
+    g.stroke();
+  };
+  trace(2, css("--lat"), v => (v/vMax)*TRACE_H, yTop + TRACE_H);
+  // accel: zero in the middle third, braking downward
+  const aBase = yTop + TRACE_H*0.55;
+  g.strokeStyle = css("--line"); g.lineWidth = 1;
+  g.beginPath(); g.moveTo(0,aBase); g.lineTo(w,aBase); g.stroke();
+  trace(5, css("--warn"), a => Math.max(-TRACE_H*0.45, Math.min(TRACE_H*0.45, a*(TRACE_H*0.45/3))), aBase);
+
+  // bookmarks — the reserved fifth hue, so a tick is findable on top of
+  // any of the four authority colours beneath it.
+  g.fillStyle = css("--mark");
+  for(const m of tl.marks){ g.fillRect(x(m)-1, 4, 2, PAD_T+BAND-4); }
+
+  // playhead
+  const t = $("#vid").currentTime || 0;
+  g.strokeStyle = css("--text"); g.lineWidth = 1.5;
+  g.beginPath(); g.moveTo(x(t), 0); g.lineTo(x(t), h); g.stroke();
+}
+
+function rowAt(t){
+  const tl = PB && PB.tl; if(!tl || !tl.rows.length) return null;
+  const b = Math.round(t);
+  let lo = 0, hi = tl.rows.length-1, best = tl.rows[0];
+  while(lo <= hi){ const m = (lo+hi)>>1;
+    if(tl.rows[m][0] === b) return tl.rows[m];
+    if(tl.rows[m][0] < b){ best = tl.rows[m]; lo = m+1; } else hi = m-1; }
+  return best;
+}
+const AUTH_NAME = ["Manual","Lateral only","Longitudinal only","Full openpilot"];
+function readout(t){
+  const r = rowAt(t); if(!r) return;
+  const set = (sel, val, cls) => { const el=$(sel); el.childNodes[0].nodeValue = val;
+                                   el.className = "v" + (cls?" "+cls:""); };
+  set("#kSpeed", (r[2]*MS).toFixed(0));
+  set("#kAccel", r[5].toFixed(2), r[5] < -0.2 ? "warn" : "");
+  set("#kLead", r[6] >= 0 ? r[6].toFixed(0) : "—", r[6] >= 0 && r[6] < 12 ? "bad" : "");
+  const a = $("#kAuth"); a.childNodes[0].nodeValue = AUTH_NAME[r[1]];
+  a.style.color = AUTH_COL()[r[1]];
+}
+
+(function ribbonInput(){
+  const c = $("#ribbon"), tip = $("#tip");
+  const seekAt = e => {
+    if(!PB || !PB.dur) return null;
+    const box = c.getBoundingClientRect();
+    const px = (e.touches ? e.touches[0].clientX : e.clientX) - box.left;
+    return Math.max(0, Math.min(PB.dur, (px/box.width)*PB.dur));
+  };
+  c.addEventListener("pointermove", e => {
+    const t = seekAt(e); if(t === null) return;
+    const r = rowAt(t); if(!r){ tip.style.opacity = 0; return; }
+    tip.textContent = `${clock(t)}\n${(r[2]*MS).toFixed(0)} mph  ${r[5].toFixed(2)} m/s²\n${AUTH_NAME[r[1]]}`;
+    tip.style.opacity = 1;
+    const box = c.getBoundingClientRect();
+    tip.style.left = Math.min(box.width-140, Math.max(0, (t/PB.dur)*box.width + 10)) + "px";
+    tip.style.top = "6px";
+  });
+  c.addEventListener("pointerleave", () => tip.style.opacity = 0);
+  c.addEventListener("pointerdown", e => {
+    const t = seekAt(e); if(t === null) return;
+    $("#vid").currentTime = t; drawRibbon(); readout(t);
+  });
+  addEventListener("resize", drawRibbon);
+})();
+
+$("#bBack").onclick = () => { if(hls){hls.destroy(); hls=null;} $("#vid").removeAttribute("src");
+                              if(poll){clearTimeout(poll); poll=null;} go("drives"); };
+const dl = what => { if(PB) location.href =
+  `/api/drives/${encodeURIComponent(PB.route)}/download?what=${what}`; };
+$("#bDlVid").onclick = () => dl("video");
+$("#bDlData").onclick = () => dl("data");
+$("#bDlAll").onclick = () => dl("all");
+function updateSaveButton(){
+  $("#bSave").textContent = PB?.saved ? "Saved · Unsave" : "Save drive";
+  $("#bSave").setAttribute("aria-pressed", !!PB?.saved);
+  $("#bSave").disabled = !PB?.loaded || SAVING.has(PB.route);
+  $("#bDel").disabled = !PB?.loaded || PB.saved || SAVING.has(PB.route);
+  $("#bDel").title = PB?.saved ? "Unsave this drive before deleting it" : "";
+}
+async function saveDrive(route, saved){
+  if(SAVING.has(route)) return;
+  SAVING.add(route); render(); updateSaveButton();
+  try{
+    const r = await api(`/api/drives/${encodeURIComponent(route)}/saved`, {
+      method:"PUT", headers:{"Content-Type":"application/json"}, body:JSON.stringify({saved})
+    });
+    const d = DRIVES.find(d => d.route === route);
+    if(d) d.saved = r.saved;
+    if(PB?.route === route) PB.saved = r.saved;
+    toast(r.saved ? "Drive saved. Automatic cleanup will skip it." : "Drive unsaved. Automatic cleanup can now remove it.");
+  }catch(e){ toast("Could not change saved status: " + e.message); }
+  finally{ SAVING.delete(route); render(); updateSaveButton(); loadDrives(true); }
+}
+$("#bSave").onclick = () => { if(PB?.loaded) saveDrive(PB.route, !PB.saved); };
+$("#camSel").onchange = () => {
+  const cam = PB.cams.find(c => c.key === $("#camSel").value);
+  if(cam && !cam.playable)
+    toast(`${cam.label} is ${cam.file} — full-resolution HEVC. Use Download to pull it.`);
+};
+
+$("#bDel").onclick = () => {
+  if(!PB) return;
+  const route = PB.route;
+  confirmModal("Delete this drive?",
+    "Every segment, video and log is removed from the device. This frees the space immediately and cannot be undone.",
+    async () => {
+      try{
+        const r = await api(`/api/drives/${encodeURIComponent(route)}`, {method:"DELETE"});
+        toast(`Deleted ${r.segments} segments, freed ${bytes(r.bytes)}`);
+        DRIVES = DRIVES.filter(d => d.route !== route);
+        closeModal(); go("drives"); render(); loadOverview();
+      }catch(e){ toast("Delete failed: " + e.message); }
+    });
+};
+
+/* ── modal ────────────────────────────────────────────────────────────── */
+function closeModal(){ $("#veil").classList.remove("on"); }
+$("#veil").onclick = e => { if(e.target.id === "veil") closeModal(); };
+addEventListener("keydown", e => { if(e.key === "Escape") closeModal(); });
+
+function confirmModal(title, body, onYes, yesLabel){
+  $("#modal").innerHTML = `<h3>${title}</h3><p>${body}</p>
+    <div class="btnrow" style="justify-content:flex-end">
+      <button class="btn" id="mNo">Cancel</button>
+      <button class="btn d" id="mYes">${yesLabel || "Delete"}</button></div>`;
+  $("#veil").classList.add("on");
+  $("#mNo").onclick = closeModal;
+  $("#mYes").onclick = onYes;
+}
+
+/* ── device actions ───────────────────────────────────────────────────── */
+async function deviceAction(action, title, body, label){
+  confirmModal(title, body, async () => {
+    try{ const r = await api("/api/device/"+action, {method:"POST"}); toast(r.message); }
+    catch(e){ toast("Failed: " + e.message); }
+    closeModal();
+  }, label);
+}
+$("#bReboot").onclick = () => deviceAction("reboot", "Reboot the device?",
+  "The car will be unavailable for about a minute.", "Reboot");
+$("#bRestart").onclick = () => deviceAction("restart", "Restart openpilot?",
+  "Ends the current drive's recording and brings the stack back up.", "Restart");
+$("#bMaps").onclick = () => deviceAction("maps", "Refresh offline maps?",
+  "The existing map database is removed first and re-downloaded, so do this on wifi and leave the device parked until it finishes.", "Refresh");
+
+/* ── flashing ─────────────────────────────────────────────────────────── */
+$("#bFlash").onclick = async () => {
+  $("#modal").innerHTML = `<h3>Flash a branch</h3><p>Loading branches…</p>`;
+  $("#veil").classList.add("on");
+  try{
+    const d = await api("/api/branches");
+    // TOLERATE BOTH SHAPES. v3.6.8 read `d.branches` off an endpoint that
+    // returned a BARE ARRAY, so this threw "Cannot read properties of undefined
+    // (reading 'slice')" and the modal was unusable. v3.6.9 names the field
+    // server-side; this normalisation is what keeps a half-updated device —
+    // new page, old server, or the reverse — degrading instead of breaking.
+    const BR = Array.isArray(d) ? d : (d && Array.isArray(d.branches) ? d.branches : []);
+    if(!BR.length) throw new Error("no branches came back");
+    // THE SERVER ALREADY SORTS NEWEST FIRST by commit date, so "recent" is just
+    // the head of the list. Ten is what fits without the modal scrolling, and
+    // the rest are one click away — the full list had grown past a screenful,
+    // which turned picking last week's build into a scrolling exercise.
+    const RECENT = 10;
+    let all = false, picked = null;
+    const draw = () => {
+      const shown = all ? BR : BR.slice(0, RECENT);
+      const more = BR.length - shown.length;
+      $("#brlist").innerHTML = shown.map(b => `
+        <div class="br" data-b="${b.name}" role="option"
+             aria-selected="${picked === b.name}">${b.name}
+          <small>${b.date ? new Date(b.date).toLocaleDateString(undefined,
+                 {month:"short",day:"numeric",year:"numeric"}) : ""}</small></div>`).join("")
+        + (more > 0 ? `<div class="br showall" id="brMore">Show all ${BR.length} branches
+             <small>${more} older</small></div>` : "");
+      $$("#brlist .br[data-b]").forEach(el => el.onclick = () => {
+        picked = el.dataset.b; $("#mGo").disabled = false; draw();
+      });
+      const more_el = $("#brMore");
+      if(more_el) more_el.onclick = () => { all = true; draw(); };
+    };
+    $("#modal").innerHTML = `<h3>Flash a branch</h3>
+      <p>The device checks out the branch and reboots. Most recent first.</p>
+      <div id="brlist"></div>
+      <div class="btnrow" style="justify-content:flex-end">
+        <button class="btn" id="mNo">Cancel</button>
+        <button class="btn p" id="mGo" disabled>Flash</button></div>`;
+    $("#mNo").onclick = closeModal;
+    draw();
+    $("#mGo").onclick = async () => {
+      $("#mGo").disabled = true; $("#mGo").textContent = "Flashing…";
+      try{ await api("/api/flash", {method:"POST", headers:{"Content-Type":"application/json"},
+                                   body: JSON.stringify({branch: picked})});
+           toast("Flashing "+picked+" — the device will reboot."); }
+      catch(e){ toast("Flash failed: " + e.message); }
+      closeModal();
+    };
+  }catch(e){ $("#modal").innerHTML = `<h3>Flash a branch</h3><p>Could not list branches: ${e.message}</p>`; }
+};
+
+/* ── verify ───────────────────────────────────────────────────────────── */
+let REPORT = "";
+$("#bRun").onclick = async () => {
+  $("#checks").innerHTML = '<div class="empty">Running…</div>';
+  try{
+    const d = await api("/api/diagnostics", {method:"POST"});
+    REPORT = d.checks.map(c => `[${c.level.toUpperCase()}] ${c.name}\n$ ${c.cmd}\n${c.output}\n`).join("\n");
+    $("#checks").innerHTML = d.checks.map(c => `
+      <div class="chk"><span class="tag ${c.level}">${c.level.toUpperCase()}</span>
+        <div style="flex:1;min-width:0"><b>${c.name}</b>
+        <pre>${(c.output||"").replace(/[<>&]/g, m => ({"<":"&lt;",">":"&gt;","&":"&amp;"}[m]))}</pre></div></div>`).join("");
+  }catch(e){ $("#checks").innerHTML = `<div class="empty">Failed: ${e.message}</div>`; }
+};
+$("#bCopy").onclick = async () => {
+  if(!REPORT) return toast("Run the checks first.");
+  try{ await navigator.clipboard.writeText(REPORT); toast("Report copied."); }
+  catch{ const t=document.createElement("textarea"); t.value=REPORT; document.body.appendChild(t);
+         t.select(); document.execCommand("copy"); t.remove(); toast("Report copied."); }
+};
+
+/* ── terminal ─────────────────────────────────────────────────────────── */
+let term, fit, sock;
+function fitTerm(){ try{ fit && fit.fit(); sendSize(); }catch{} }
+function sendSize(){
+  if(sock && sock.readyState === 1 && term)
+    sock.send(JSON.stringify({type:"resize", cols:term.cols, rows:term.rows}));
+}
+function bootTerm(){
+  if(term || !window.Terminal) return;
+  term = new Terminal({ fontFamily: css("--mono"), fontSize: 13, cursorBlink: true,
+    theme:{ background:"#0A0D11", foreground:css("--text"), cursor:css("--live") } });
+  fit = new FitAddon.FitAddon(); term.loadAddon(fit);
+  term.open($("#term")); fit.fit();
+  sock = new WebSocket((location.protocol==="https:"?"wss":"ws")+"://"+location.host+"/ws");
+  sock.binaryType = "arraybuffer";
+  sock.onopen = sendSize;
+  sock.onmessage = e => term.write(typeof e.data === "string" ? e.data : new Uint8Array(e.data));
+  sock.onclose = () => term.write("\r\n\x1b[38;5;203m[disconnected]\x1b[0m\r\n");
+  term.onData(d => { if(sock.readyState === 1) sock.send(d); });
+  addEventListener("resize", fitTerm);
+}
+
+/* ── boot ─────────────────────────────────────────────────────────────── */
+loadOverview();
+bootTerm();
+setInterval(loadOverview, 30000);
+</script>
+</body>
+</html>

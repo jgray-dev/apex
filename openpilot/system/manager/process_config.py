@@ -6,8 +6,16 @@ from opendbc.car.structs import car
 from openpilot.common.params import Params
 from openpilot.common.hardware import PC, COMMA_HARDWARE
 from openpilot.system.manager.process import PythonProcess, NativeProcess, DaemonProcess
+from openpilot.apex.jetlink.adapter import hooks as jetlink_hooks
+from openpilot.apex.jetlink.process import JetlinkProcess
 
 WEBCAM = os.getenv("USE_WEBCAM") is not None
+
+def driver_view_only(started: bool, params: Params, CP: car.CarParams) -> bool:  # apex: DM model only in Driver View
+  return params.get_bool("IsDriverViewEnabled")
+
+def jetlink_should_run(started: bool, params: Params, CP: car.CarParams) -> bool:  # apex: Jetlink USB gadget owner
+  return jetlink_hooks().should_run(started, params, CP)
 
 def driverview(started: bool, params: Params, CP: car.CarParams) -> bool:
   return started or params.get_bool("IsDriverViewEnabled")
@@ -88,7 +96,11 @@ procs = [
   PythonProcess("modeld", "openpilot.selfdrive.modeld.modeld", only_onroad),
   PythonProcess("navd", "openpilot.selfdrive.navigation.navd", navigation),
   PythonProcess("mapsd", "openpilot.selfdrive.navigation.mapsd", navigation),
-  PythonProcess("dmonitoringmodeld", "openpilot.selfdrive.modeld.dmonitoringmodeld", driverview, enabled=(WEBCAM or not PC)),
+  PythonProcess("dmonitoringmodeld", "openpilot.selfdrive.modeld.dmonitoringmodeld", driver_view_only, enabled=(WEBCAM or not PC)),
+  JetlinkProcess("jetlinkd", "openpilot.apex.jetlink.adapter", jetlink_should_run, enabled=COMMA_HARDWARE and not os.environ.get("OPENPILOT_PREFIX")),
+  PythonProcess("apex_mapd", "openpilot.apex.sla.mapd_manager", always_run, enabled=not PC),
+  PythonProcess("apex_auto_updater", "openpilot.apex.sla.auto_updater", only_offroad, enabled=not PC),
+  PythonProcess("apex_web", "openpilot.apex.web.webserver", always_run),
 
   PythonProcess("sensord", "openpilot.system.sensord.sensord", only_onroad, enabled=not PC),
   PythonProcess("ui", "openpilot.selfdrive.ui.ui", always_run),

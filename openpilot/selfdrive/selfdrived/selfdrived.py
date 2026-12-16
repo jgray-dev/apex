@@ -16,6 +16,9 @@ from openpilot.common.realtime import config_realtime_process, Priority, Ratekee
 from openpilot.common.swaglog import cloudlog
 from openpilot.common.gps import get_gps_location_service
 
+from openpilot import apex
+from openpilot.apex.jetlink import adapter as jetlink_adapter
+from openpilot.apex.mads import MadsController
 from openpilot.selfdrive.car.car_events import CarEvents
 from openpilot.selfdrive.locationd.helpers import PoseCalibrator, Pose
 from openpilot.selfdrive.selfdrived.events import Events, ET
@@ -132,6 +135,8 @@ class SelfdriveD:
     self.dm_lockout_set = False
     self.dm_uncertain_alerted = False
     self.state_machine = StateMachine()
+    self.mads = MadsController(self.CP)  # apex: independent lateral & longitudinal MADS
+    self.jetlink_swaps = jetlink_adapter.hooks().swap_events(DT_CTRL)  # apex: silent mid-drive model swap tracker
     self.rk = Ratekeeper(100, print_delay_threshold=None)
 
     # Determine startup event
@@ -171,6 +176,12 @@ class SelfdriveD:
     chestnut_present = self.sm['deviceState'].chestnutPresent
     model_unavailable = big_active is True and self.sm.seen['modelV2'] and not self.sm.alive['modelV2']
     big_failed = big_active is False or model_unavailable or (self.big_model_active and not chestnut_present)
+    # apex: Jetlink handles its own seamless mid-drive swaps without alerting or screaming
+    if self.jetlink_swaps is not None:
+      try:
+        self.jetlink_swaps.update()
+      except Exception:
+        pass
     if big_failed and not self.big_model_failed:
       self.events.add(EventName.bigModelFailed)
       self.big_model_ready_t = time.monotonic()
@@ -215,7 +226,7 @@ class SelfdriveD:
       self.events.add(EventName.resumeBlocked)
 
     # Handle DM
-    if not self.CP.notCar:
+    if not self.CP.notCar and not apex.DRIVER_MONITORING_OFF:  # apex: DM off
       # Block engaging until lockout times out or ignition reset
       if self.sm['driverMonitoringState'].lockout and not self.dm_lockout_set:
         self.params.put_bool("DriverTooDistracted", True)
@@ -359,7 +370,8 @@ class SelfdriveD:
     if self.big_model_active and big_failed:
       self.events.add(EventName.bigModelFailed)
 
-    not_running = {p.name for p in self.sm['managerState'].processes if not p.running and p.shouldBeRunning}
+    _apex_ignored = {"apex_web", "apex_mapd", "apex_auto_updater", "jetlinkd"}  # apex: non-critical daemons never block engagement
+    not_running = {p.name for p in self.sm['managerState'].processes if not p.running and p.shouldBeRunning and p.name not in _apex_ignored}
     if self.sm.recv_frame['managerState'] and len(not_running):
       if not_running != self.not_running_prev:
         cloudlog.event("process_not_running", not_running=not_running, error=True)
@@ -568,6 +580,16 @@ class SelfdriveD:
     self.update_events(CS)
     if not self.CP.passive and self.initialized:
       self.enabled, self.active = self.state_machine.update(self.events)
+    # apex: update independent MADS lateral state (stays active across brake/cancel while Main is on)
+    hard_blocked = (
+      self.events.contains(ET.IMMEDIATE_DISABLE)
+      and not self.events.has(EventName.pedalPressed)
+      and not self.events.has(EventName.buttonCancel)
+      and not self.events.has(EventName.pcmDisable)
+      and not self.events.has(EventName.speedTooLow)
+      and not self.events.has(EventName.cruiseDisabled)
+    )
+    self.mads.update(CS, self.enabled, self.active, self.initialized, hard_blocked=hard_blocked)
     self.update_alerts(CS)
 
     self.publish_selfdriveState(CS)

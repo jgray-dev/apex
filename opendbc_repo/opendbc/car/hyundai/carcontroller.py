@@ -128,18 +128,21 @@ class CarController(CarControllerBase):
   def create_can_msgs(self, apply_steer_req, apply_torque, torque_fault, set_speed_in_units, accel, stopping, hud_control, actuators, CS, CC):
     can_sends = []
 
-    # HUD messages
-    sys_warning, sys_state, left_lane_warning, right_lane_warning = process_hud_alert(CC.enabled, self.car_fingerprint,
+    # HUD messages (apex: show active steering on dash during MADS lateral-only too)
+    lat_hud = CC.enabled or CC.latActive
+    sys_warning, sys_state, left_lane_warning, right_lane_warning = process_hud_alert(lat_hud, self.car_fingerprint,
                                                                                       hud_control)
 
     can_sends.append(hyundaican.create_lkas11(self.packer, self.frame, self.CP, apply_torque, apply_steer_req,
-                                              torque_fault, CS.lkas11, sys_warning, sys_state, CC.enabled,
+                                              torque_fault, CS.lkas11, sys_warning, sys_state, lat_hud,
                                               hud_control.leftLaneVisible, hud_control.rightLaneVisible,
                                               left_lane_warning, right_lane_warning))
 
     # Button messages
     if not self.CP.openpilotLongitudinalControl:
-      if self.cancel_counter > CANCEL_BUTTON_DELAY_FRAMES:
+      # apex: silence brake-with-lead disengage chime (pressing brake cancels stock cruise natively;
+      # redundant CLU11 CANCEL spam while braking triggers the lead-drop chime on classic-CAN Kia/Hyundai)
+      if self.cancel_counter > CANCEL_BUTTON_DELAY_FRAMES and not CS.out.brakePressed:
         can_sends.append(hyundaican.create_clu11(self.packer, self.frame, CS.clu11, Buttons.CANCEL, self.CP))
       elif CC.cruiseControl.resume:
         # send resume at a max freq of 10Hz
@@ -159,7 +162,7 @@ class CarController(CarControllerBase):
 
     # 20 Hz LFA MFA message
     if self.frame % 5 == 0 and self.CP.flags & HyundaiFlags.SEND_LFA.value:
-      can_sends.append(hyundaican.create_lfahda_mfc(self.packer, CC.enabled))
+      can_sends.append(hyundaican.create_lfahda_mfc(self.packer, CC.enabled or CC.latActive))
 
     # 5 Hz ACC options
     if self.frame % 20 == 0 and self.CP.openpilotLongitudinalControl:

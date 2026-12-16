@@ -999,13 +999,13 @@ EVENTS: dict[int, dict[str, Alert | AlertCallbackType]] = {
   },
 
   # When the car is driving faster than most cars in the training data, the model outputs can be unpredictable.
+  # apex: soften speedTooHigh to silent small banner, no audio/disengage/NO_ENTRY
   EventName.speedTooHigh: {
     ET.WARNING: Alert(
       "Speed Too High",
       "Model uncertain at this speed",
-      AlertStatus.userPrompt, AlertSize.mid,
-      Priority.HIGH, VisualAlert.steerRequired, AudibleAlert.promptRepeat, 4.),
-    ET.NO_ENTRY: NoEntryAlert("Slow down to engage"),
+      AlertStatus.normal, AlertSize.small,
+      Priority.LOWER, VisualAlert.none, AudibleAlert.none, 2.),
   },
 
   EventName.vehicleSensorsInvalid: {

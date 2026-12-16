@@ -1,18 +1,23 @@
 #!/usr/bin/env python3
 import math
+import time
 from numbers import Number
 
+from openpilot import apex
+from openpilot.apex.lateral import BlinkerPauseLateral, KnotFilter, LatSmoother
+from openpilot.apex.mads import read_mads_state, write_mads_state
 from openpilot.cereal import log
 from opendbc.car.structs import car
 import openpilot.cereal.messaging as messaging
 from openpilot.common.constants import CV
 from openpilot.common.params import Params
-from openpilot.common.realtime import config_realtime_process, DT_CTRL, Priority, Ratekeeper
+from openpilot.common.realtime import config_realtime_process, DT_CTRL, DT_MDL, Priority, Ratekeeper
 from openpilot.common.swaglog import cloudlog
 
 from opendbc.car.car_helpers import interfaces
 from opendbc.car.vehicle_model import VehicleModel
-from openpilot.selfdrive.controls.lib.drive_helpers import clip_curvature
+from openpilot.selfdrive.controls.lib.drive_helpers import clip_curvature, get_curvature_from_plan, MAX_CURVATURE
+from openpilot.selfdrive.modeld.constants import ModelConstants
 from openpilot.selfdrive.controls.lib.latcontrol import LatControl
 from openpilot.selfdrive.controls.lib.latcontrol_pid import LatControlPID
 from openpilot.selfdrive.controls.lib.latcontrol_angle import LatControlAngle, STEER_ANGLE_SATURATION_THRESHOLD
@@ -46,6 +51,14 @@ class Controls:
     self.steer_limited_by_safety = False
     self.curvature = 0.0
     self.desired_curvature = 0.0
+    # apex: Funnypilot 3.7.14 KnotFilter + LatSmoother, ModelSettle blinker pause, 0.3s soft ramp, BrakeAssist
+    self.knot_filter = KnotFilter(enabled=apex.LATERAL_FILTERS_ENABLED)
+    self.lat_smooth = LatSmoother()
+    self.blinker_pause = BlinkerPauseLateral()
+    self.apex_ramp = apex.TorqueRamp(DT_CTRL, ramp_s=apex.SOFT_ENGAGE_RAMP_S)
+    self.apex_brake = apex.BrakeAssist(DT_CTRL)
+    self._mads_publish_t = 0.0
+    self._mads_last_tuple = None
 
     self.pose_calibrator = PoseCalibrator()
     self.calibrated_pose: Pose | None = None
@@ -97,9 +110,32 @@ class Controls:
 
     # Check which actuators can be enabled
     standstill = abs(CS.vEgo) <= max(self.CP.minSteerSpeed, 0.3) or CS.standstill
-    CC.latActive = self.sm['selfdriveState'].active and not CS.steerFaultTemporary and not CS.steerFaultPermanent and \
-                   (not standstill or self.CP.steerAtStandstill)
+    # apex: MADS allows lateral independently of longitudinal (CC.enabled)
+    mads = read_mads_state() if apex.MADS_ENABLED else None
+    lat_base = bool(mads.active) if (mads is not None and mads.ts > 0.0) else self.sm['selfdriveState'].active
+    lat_wanted = lat_base and not CS.steerFaultTemporary and not CS.steerFaultPermanent and \
+                 (not standstill or self.CP.steerAtStandstill)
+    now_mono = time.monotonic()
+    blinker_paused = self.blinker_pause.update(
+      CS,
+      model=model_v2,
+      now=now_mono,
+      received=self.sm.recv_time['modelV2'],
+      stamp=self.sm.logMonoTime['modelV2'],
+      valid=self.sm.valid['modelV2'],
+      measured_curvature=self.curvature,
+    ) if lat_wanted else (self.blinker_pause.reset() or False)
+    CC.latActive = bool(lat_wanted and not blinker_paused)
     CC.longActive = CC.enabled and not any(e.overrideLongitudinal for e in self.sm['onroadEvents']) and self.CP.openpilotLongitudinalControl
+    if mads is not None and mads.ts > 0.0:
+      mads_key = (mads.enabled, mads.active, mads.paused, CC.latActive, CC.longActive, blinker_paused)
+      if mads_key != self._mads_last_tuple or (now_mono - self._mads_publish_t) >= 0.05:
+        self._mads_last_tuple = mads_key
+        self._mads_publish_t = now_mono
+        write_mads_state(
+          enabled=mads.enabled, active=mads.active, paused=mads.paused, main_on=mads.main_on,
+          lat_active=CC.latActive, long_active=CC.longActive, blinker_paused=blinker_paused,
+        )
 
     actuators = CC.actuators
     actuators.longControlState = self.LoC.long_control_state
@@ -111,27 +147,53 @@ class Controls:
 
     if not CC.latActive:
       self.LaC.reset()
+      self.knot_filter.reset()
+      self.lat_smooth.reset(self.curvature)
     if not CC.longActive:
       self.LoC.reset()
 
     # accel PID loop
     pid_accel_limits = self.CI.get_pid_accel_limits(self.CP, CS.vEgo, CS.vCruise * CV.KPH_TO_MS)
     actuators.accel = float(self.LoC.update(CC.longActive, CS, long_plan.aTarget, long_plan.shouldStop, pid_accel_limits))
+    if apex.BRAKE_ASSIST_ENABLED:  # apex: K5 lag-aware closed-loop brake verification
+      actuators.accel = float(self.apex_brake.update(
+        actuators.accel, CS.aEgo, CS.vEgo, bool(CC.longActive),
+        bool(CS.gasPressed or CS.brakePressed),
+        self.LoC.long_control_state == car.CarControl.Actuators.LongControlState.stopping,
+      ))
 
     # Steering PID loop and lateral MPC
     # Reset desired curvature to current to avoid violating the limits on engage
+    lat_delay = self.sm["lateralDelay"].lateralDelay + LAT_SMOOTH_SECONDS
     if self.sm.valid['lateralManeuverPlan']:
       new_desired_curvature = self.sm['lateralManeuverPlan'].desiredCurvature if CC.latActive else self.curvature
+    elif CC.latActive and apex.LATERAL_FILTERS_ENABLED:
+      new_knot = bool(self.sm.updated['modelV2'])
+      next_est = self._model_lookahead_curv(model_v2, lat_delay, CS.vEgo) if new_knot else None
+      model_curv = model_v2.action.desiredCurvature
+      if new_knot:
+        model_curv = self.knot_filter.update(model_curv, CS.vEgo)
+      new_desired_curvature = self.lat_smooth.update(model_curv, new_knot, now_mono, next_est)
+      if new_knot:
+        self.knot_filter.set_prediction(next_est)
     else:
       new_desired_curvature = model_v2.action.desiredCurvature if CC.latActive else self.curvature
     self.desired_curvature, curvature_limited = clip_curvature(CS.vEgo, self.desired_curvature, new_desired_curvature, lp.roll)
-    lat_delay = self.sm["lateralDelay"].lateralDelay + LAT_SMOOTH_SECONDS
 
     actuators.curvature = self.desired_curvature
-    steer, lateral_output, lac_log = self.LaC.update(CC.latActive, CS, self.VM, lp,
-                                                     self.steer_limited_by_safety, self.desired_curvature,
-                                                     curvature_limited, lat_delay)
-    actuators.torque = float(steer)
+    if isinstance(self.LaC, LatControlTorque):
+      steer, lateral_output, lac_log = self.LaC.update(CC.latActive, CS, self.VM, lp,
+                                                       self.steer_limited_by_safety, self.desired_curvature,
+                                                       curvature_limited, lat_delay,
+                                                       calibrated_pose=self.calibrated_pose)
+    else:
+      steer, lateral_output, lac_log = self.LaC.update(CC.latActive, CS, self.VM, lp,
+                                                       self.steer_limited_by_safety, self.desired_curvature,
+                                                       curvature_limited, lat_delay)
+    # apex: 0.3s soft engage ramp + 10->0 mph low-speed torque taper
+    ramp_scale = self.apex_ramp.update(CC.latActive)
+    taper_scale = apex.torque_taper_scale(CS.vEgo)
+    actuators.torque = float(steer * ramp_scale * taper_scale)
     if self.CP.steerControlType == car.CarParams.SteerControlType.curvature:
       actuators.curvature = float(lateral_output)
     else:
@@ -147,6 +209,18 @@ class Controls:
         setattr(actuators, p, 0.0)
 
     return CC, lac_log
+
+  def _model_lookahead_curv(self, model_v2, lat_delay, vego):
+    # apex: sample model plan one step past action horizon for KnotFilter & LatSmoother
+    try:
+      yaws = model_v2.orientation.z
+      yaw_rates = model_v2.orientationRate.z
+      if len(yaws) < len(ModelConstants.T_IDXS) or len(yaw_rates) < 1:
+        return None
+      c = float(get_curvature_from_plan(yaws, yaw_rates, ModelConstants.T_IDXS, vego, lat_delay + 2 * DT_MDL))
+      return c if math.isfinite(c) and abs(c) <= MAX_CURVATURE else None
+    except Exception:
+      return None
 
   def publish(self, CC, lac_log):
     CS = self.sm['carState']
@@ -165,7 +239,7 @@ class Controls:
     hudControl = CC.hudControl
     hudControl.setSpeed = float(CS.vCruiseCluster * CV.KPH_TO_MS)
     hudControl.speedVisible = CC.enabled
-    hudControl.lanesVisible = CC.enabled
+    hudControl.lanesVisible = CC.enabled or CC.latActive  # apex: MADS lateral-only dash indicator
     hudControl.leadVisible = self.sm['longitudinalPlan'].hasLead
     hudControl.leadDistanceBars = self.sm['selfdriveState'].personality.raw + 1
     hudControl.visualAlert = self.sm['selfdriveState'].alertHudVisual
@@ -176,13 +250,16 @@ class Controls:
       hudControl.leftLaneDepart = self.sm['driverAssistance'].leftLaneDeparture
       hudControl.rightLaneDepart = self.sm['driverAssistance'].rightLaneDeparture
 
-    if self.sm['selfdriveState'].active:
+    # apex: update steer_limited_by_safety whenever CC.latActive is True (fixes stale latch in MADS lateral-only)
+    if CC.latActive:
       CO = self.sm['carOutput']
       if self.CP.steerControlType == car.CarParams.SteerControlType.angle:
         self.steer_limited_by_safety = abs(CC.actuators.steeringAngleDeg - CO.actuatorsOutput.steeringAngleDeg) > \
                                               STEER_ANGLE_SATURATION_THRESHOLD
       else:
         self.steer_limited_by_safety = abs(CC.actuators.torque - CO.actuatorsOutput.torque) > 1e-2
+    else:
+      self.steer_limited_by_safety = False
 
     # TODO: both controlsState and carControl valids should be set by
     #       sm.all_checks(), but this creates a circular dependency

@@ -2,6 +2,7 @@
 import os
 import time
 import numpy as np
+from openpilot import apex
 from openpilot.cereal import log
 from opendbc.car.interfaces import ACCEL_MIN, ACCEL_MAX
 from openpilot.common.realtime import DT_MDL
@@ -63,6 +64,8 @@ CLIP_MODEL_LEAD_ACCEL = 2.0
 LEAD_FALLBACK_RANGE = [2.5, 3.5]
 
 def get_jerk_factor(personality=log.LongitudinalPersonality.standard):
+  if apex.ENFORCE_FOLLOW:  # apex: Funnypilot 3.7.14 jerk factors (relaxed=2.0, standard=1.0, aggressive=0.5)
+    return apex.jerk_factor(personality)
   if personality==log.LongitudinalPersonality.relaxed:
     return 1.0
   elif personality==log.LongitudinalPersonality.standard:
@@ -73,7 +76,9 @@ def get_jerk_factor(personality=log.LongitudinalPersonality.standard):
     raise NotImplementedError("Longitudinal personality not supported")
 
 
-def get_T_FOLLOW(personality=log.LongitudinalPersonality.standard):
+def get_T_FOLLOW(personality=log.LongitudinalPersonality.standard, v_ego=None):
+  if apex.ENFORCE_FOLLOW:  # apex: exact Funnypilot 3.7.14 follow distances + low-speed cushion
+    return apex.follow_time(personality, v_ego)
   if personality in (log.LongitudinalPersonality.relaxed, log.LongitudinalPersonality.standard):
     return 1.45
   elif personality==log.LongitudinalPersonality.aggressive:
@@ -331,7 +336,7 @@ class LongitudinalMpc:
     return radar_xv
 
   def update(self, modelV2, radarstate, personality=log.LongitudinalPersonality.standard):
-    t_follow = get_T_FOLLOW(personality)
+    t_follow = get_T_FOLLOW(personality, v_ego=self.x0[1])
 
     lead_xv_0 = self.process_lead(modelV2.leadsV3[0] if modelV2 is not None else None, radarstate.leadOne)
     lead_xv_1 = self.process_lead(modelV2.leadsV3[1] if modelV2 is not None else None, radarstate.leadTwo)
@@ -341,6 +346,11 @@ class LongitudinalMpc:
     # and then treat that as a stopped car/obstacle at this new distance.
     lead_0_obstacle = lead_xv_0[:,0] + get_stopped_equivalence_factor(lead_xv_0[:,1])
     lead_1_obstacle = lead_xv_1[:,0] + get_stopped_equivalence_factor(lead_xv_1[:,1])
+    if apex.ENFORCE_FOLLOW:  # apex: Funnypilot 3.7.14 7.5 m stopped gap (+1.5 m over compiled 6.0 m)
+      if radarstate.leadOne.present:
+        lead_0_obstacle = lead_0_obstacle - apex.FOLLOW_STOPPED_EXTRA_M
+      if radarstate.leadTwo.present:
+        lead_1_obstacle = lead_1_obstacle - apex.FOLLOW_STOPPED_EXTRA_M
 
     x_obstacles = np.column_stack([lead_0_obstacle, lead_1_obstacle])
     self.source = MPC_SOURCES[np.argmin(x_obstacles[0])]

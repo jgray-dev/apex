@@ -1,3 +1,4 @@
+from openpilot import apex
 from openpilot.cereal import log
 from opendbc.car.structs import car
 from opendbc.car import DT_CTRL, structs
@@ -105,7 +106,7 @@ class CarEvents:
 
     if CS.doorOpen:
       events.add(EventName.doorOpen)
-    if CS.seatbeltUnlatched:
+    if CS.seatbeltUnlatched and not apex.IGNORE_SEATBELT:  # apex
       events.add(EventName.seatbeltNotLatched)
     if CS.gearShifter != GearShifter.drive and CS.gearShifter not in CI.DRIVABLE_GEARS:
       events.add(EventName.wrongGear)
@@ -113,7 +114,7 @@ class CarEvents:
       events.add(EventName.reverseGear)
     if not CS.cruiseState.available:
       events.add(EventName.wrongCarMode)
-    if CS.espDisabled:
+    if CS.espDisabled and not apex.IGNORE_ESC:  # apex
       events.add(EventName.espDisabled)
     if CS.espActive:
       events.add(EventName.espActive)

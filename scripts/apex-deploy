@@ -1,0 +1,112 @@
+#!/usr/bin/env bash
+# Deploy Apex (prebuilt Openpilot 1.0 release-tizi + Apex pure-Python & MADS Panda FW)
+# to a comma 3X over SSH with ZERO on-device C++ compilation.
+#
+#   stage      copy tree to /data/apex_new and verify it (nothing live changes)
+#   agnos      pre-flash AGNOS 20.8 into the INACTIVE slot and verify it
+#   activate   back up params, swap /data/openpilot (needs stage + agnos). Does NOT reboot
+#   finish     after reboot: wait for boot on AGNOS 20.8, enable Jetlink USB, verify
+#   verify     live checks on device (AGNOS, commit, manager, jetlinkd, Web UI :8888, USB)
+#   rollback   restore previous tree + params + previous AGNOS slot
+#
+# Env: DEVICE=comma@192.168.86.52
+set -euo pipefail
+cd "$(git rev-parse --show-toplevel)"
+DEVICE="${DEVICE:-comma@192.168.86.52}"
+DATA="${DATA:-/data}"
+STAGE=$DATA/apex_new
+LIVE=$DATA/openpilot
+PY="${DEVICE_PY:-/usr/local/venv/bin/python3}"
+MANIFEST=openpilot/system/hardware/comma/agnos.json
+run() { ssh -o ConnectTimeout=10 -o BatchMode=yes "$DEVICE" "$@"; }
+die() { echo "ERROR: $*" >&2; exit 1; }
+want_agnos=$(sed -n 's/^ *export AGNOS_VERSION="\([^"]*\)".*/\1/p' launch_env.sh | head -1)
+[[ -n "$want_agnos" ]] || die "could not read AGNOS_VERSION from launch_env.sh"
+
+offroad() { [[ "$(run "cat $DATA/params/d/IsOnroad 2>/dev/null || echo 0")" != 1 ]] || die "car is onroad; turn it off first"; }
+have_agnos() { run 'cat /VERSION'; }
+agnos_ready() { run "cd $STAGE && PYTHONPATH=$STAGE $PY openpilot/common/hardware/comma/agnos.py --verify $MANIFEST"; }
+
+case "${1:-}" in
+  stage)
+    [[ -z "$(git status --porcelain)" ]] || die "commit your changes first; device gets exactly what is committed"
+    scripts/apex-verify
+    run true || die "cannot reach $DEVICE"
+    offroad
+    echo ">> device AGNOS $(have_agnos), Apex needs $want_agnos"
+    run 'sudo -n true' || die "passwordless sudo is missing on the comma"
+    free=$(run "df -BG --output=avail $DATA | tail -1 | tr -dc 0-9")
+    [[ "$free" -ge 6 ]] || die "only ${free}G free, need 6G"
+    run "rm -rf $STAGE && mkdir -p $STAGE"
+    rsync -a --exclude __pycache__ --exclude .venv ./ "$DEVICE:$STAGE/"
+    run "cd $STAGE && for r in \$(git remote); do git remote remove \$r; done; git remote add origin https://github.com/jgray-dev/apex.git; git remote set-url --push origin DISABLED"
+    [[ "$(run "git -C $STAGE rev-parse HEAD")" == "$(git rev-parse HEAD)" ]] || die "staged commit differs"
+    run "test -f $STAGE/prebuilt" || die "prebuilt marker missing"
+    run "echo $(git rev-parse HEAD) > $STAGE/.git/apex-staged"
+    echo ">> STAGED and verified $(git rev-parse --short HEAD). Next: scripts/apex-deploy agnos"
+    ;;
+  agnos)
+    offroad
+    run "test -f $STAGE/.git/apex-staged" || die "run stage first"
+    if [[ "$(have_agnos)" == "$want_agnos" ]]; then echo ">> already on AGNOS $want_agnos"; exit 0; fi
+    run "cd $STAGE && PYTHONPATH=$STAGE $PY openpilot/common/hardware/comma/agnos.py $MANIFEST" || die "AGNOS download failed; running OS untouched"
+    agnos_ready || die "AGNOS did not verify; re-run agnos"
+    echo ">> AGNOS $want_agnos verified in inactive slot. Next: scripts/apex-deploy activate"
+    ;;
+  activate)
+    offroad
+    [[ "$(run "cat $STAGE/.git/apex-staged 2>/dev/null")" == "$(git rev-parse HEAD)" ]] || die "stage has not completed for this commit"
+    [[ "$(have_agnos)" == "$want_agnos" ]] || agnos_ready || die "run agnos first"
+    ts=$(date +%Y%m%d-%H%M%S)
+    run "set -e; tar -C $DATA --warning=no-file-changed -czf $DATA/apex_params_$ts.tgz params || [ \$? -eq 1 ]; cat /VERSION > $DATA/apex_prev_agnos"
+    run "set -e; mv $LIVE $DATA/openpilot_prev_$ts; mv $STAGE $LIVE || { mv $DATA/openpilot_prev_$ts $LIVE; exit 1; }; echo $ts > $DATA/apex_prev_ts; sync"
+    echo ">> ACTIVATED. Now reboot:  ssh $DEVICE sudo reboot"
+    echo "   (Note: Panda H7 will auto-flash MADS debug firmware on first boot in ~2s.)"
+    echo "   Then run:  scripts/apex-deploy finish"
+    ;;
+  finish)
+    for _ in $(seq "${TRIES:-60}"); do
+      [[ "$(have_agnos 2>/dev/null)" == "$want_agnos" ]] && run "pgrep -f manager.py >/dev/null" 2>/dev/null && { ready=1; break; }
+      sleep "${WAIT:-10}"
+    done
+    [[ "${ready:-0}" == 1 ]] || die "boot has not finished (AGNOS: $(have_agnos 2>/dev/null || echo unreachable))"
+    run "mkdir -p $DATA/apex/jetlink && printf 1 > $DATA/apex/jetlink/JetlinkMode && printf 0 > $DATA/apex/jetlink/JetlinkChargePhone"
+    run "printf 1 > $DATA/params/d/DisableUpdates" || true
+    exec "$0" verify
+    ;;
+  verify)
+    run "DATA=$DATA WANT=$want_agnos HEAD_WANT=$(git rev-parse HEAD) bash -s" <<'REMOTE'
+rc=0; ok() { echo "  ok   $*"; }; bad() { echo "  FAIL $*"; rc=1; }
+chk() { local what="$1"; shift; if "$@" >/dev/null 2>&1; then ok "$what"; else bad "$what"; fi; }
+cd $DATA/openpilot || exit 1
+chk "AGNOS $WANT (have $(cat /VERSION))" test "$(cat /VERSION)" = "$WANT"
+chk "running this commit" test "$(git rev-parse HEAD)" = "$HEAD_WANT"
+chk "manager running" pgrep -f manager.py
+chk "apex_web (:8888) listening" curl -sf http://127.0.0.1:8888/api/version
+chk "jetlinkd running" pgrep -f 'apex.jetlink.adapter'
+chk "apex_mapd running" pgrep -f 'apex.sla.mapd_manager'
+echo "--- Web UI version: $(curl -sf http://127.0.0.1:8888/api/version || echo down)"
+echo "--- Jetlink gadget: $(cat /dev/shm/jetlink-gadget 2>/dev/null || echo none)"
+echo "--- USB-C: power=$(cat /sys/class/usbpd/usbpd0/current_pr 2>/dev/null) data=$(cat /sys/class/usbpd/usbpd0/current_dr 2>/dev/null)"
+speed=$(cat /sys/class/udc/*/current_speed 2>/dev/null | head -1); echo "--- USB speed: ${speed:-unknown}"
+sudo -n ./jetlink_repo/jetlink/comma/jetlink-root.sh check 2>&1 | head -15 || true
+exit $rc
+REMOTE
+    ;;
+  rollback)
+    offroad
+    ts=$(run "cat $DATA/apex_prev_ts") || die "no rollback recorded"
+    old=$(run "cat $DATA/apex_prev_agnos"); now=$(run 'cat /VERSION')
+    run "test -d $DATA/openpilot_prev_$ts" || die "previous tree is gone"
+    if [[ "$old" != "$now" ]]; then
+      cur=$(run 'abctl --boot_slot' | tr -d '[:space:]')
+      case "$cur" in _a) lab=b; num=1 ;; _b) lab=a; num=0 ;; *) die "unknown boot slot '$cur'" ;; esac
+      other=$(run "sudo mkdir -p /tmp/apex_slot && sudo mount -o ro /dev/disk/by-partlabel/system_$lab /tmp/apex_slot && cat /tmp/apex_slot/VERSION; sudo umount /tmp/apex_slot")
+      [[ "$other" == "$old" ]] || die "slot $lab holds AGNOS '$other', not $old"
+    fi
+    run "set -e; mv $LIVE $DATA/apex_old_$ts; mv $DATA/openpilot_prev_$ts $LIVE; mkdir -p $DATA/apex_restore; tar -C $DATA/apex_restore -xzf $DATA/apex_params_$ts.tgz; rm -rf $DATA/params_apex; mv $DATA/params $DATA/params_apex; mv $DATA/apex_restore/params $DATA/params; sync"
+    if [[ "$old" != "$now" ]]; then run "sudo abctl --set_active $num"; fi
+    echo ">> rolled back. Reboot: ssh $DEVICE sudo reboot"
+    ;;
+  *) sed -n 2,14p "$0"; exit 2 ;;
+esac
