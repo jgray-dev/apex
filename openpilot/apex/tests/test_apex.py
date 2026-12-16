@@ -106,8 +106,19 @@ class TestApexCorePrimitives(unittest.TestCase):
     self.assertEqual(apex.jerk_factor(0), 0.5)
     self.assertEqual(apex.jerk_factor(1), 1.0)
     self.assertEqual(apex.jerk_factor(2), 2.0)
-    # Stopped gap = 7.5 m
-    self.assertAlmostEqual(apex.desired_follow_distance(0.0, 1), 7.5)
+    # Stopped gap = 4.5 m default (configurable via /data/apex/config.json stop_distance_m)
+    apex._stop_dist_cache = (0.0, apex.STOP_DISTANCE_TARGET)
+    self.assertAlmostEqual(apex.stop_distance_m(), 4.5)
+    self.assertAlmostEqual(apex.stop_distance_extra_m(), -1.5)
+    self.assertAlmostEqual(apex.desired_follow_distance(0.0, 1), 4.5)
+    with tempfile.TemporaryDirectory() as td:
+      cfg_path = Path(td) / "config.json"
+      cfg_path.write_text('{"stop_distance_m": 5.2}\n')
+      with mock.patch.object(apex, "CONFIG_PATH", cfg_path):
+        apex._stop_dist_cache = (0.0, apex.STOP_DISTANCE_TARGET)
+        self.assertAlmostEqual(apex.stop_distance_m(), 5.2)
+        self.assertAlmostEqual(apex.stop_distance_extra_m(), -0.8)
+    apex._stop_dist_cache = (0.0, apex.STOP_DISTANCE_TARGET)
 
 
 class TestLateralFilters(unittest.TestCase):
@@ -319,6 +330,47 @@ class TestHudAndAlerts(unittest.TestCase):
       self.assertTrue(is_quiet_alert("personalityChanged/warning", status=0))
       self.assertFalse(is_quiet_alert("fcw/warning", status=1))
       self.assertFalse(is_quiet_alert("preLaneChangeLeft/warning", status=2))  # critical never silenced
+
+  def test_big_model_icon_only_draws_when_big_active(self):
+    circles = []
+    tris = []
+    fake_rl = types.SimpleNamespace(
+      Color=lambda *a: a,
+      Vector2=lambda x, y: (x, y),
+      Rectangle=lambda x, y, w, h: types.SimpleNamespace(x=x, y=y, width=w, height=h),
+      draw_circle_v=lambda pos, r, col: circles.append((pos, r, col)),
+      draw_triangle=lambda a, b, c, col: tris.append((a, b, c, col)),
+      WHITE=(255, 255, 255, 255),
+    )
+    fake_app = types.SimpleNamespace(
+      FontWeight=types.SimpleNamespace(BOLD=1, SEMI_BOLD=2),
+      gui_app=types.SimpleNamespace(font=lambda w: None),
+    )
+    fake_tm = types.SimpleNamespace(measure_text_cached=lambda *a: types.SimpleNamespace(x=10, y=10))
+    sys.modules.pop("openpilot.apex.hud.widgets", None)
+    with mock.patch.dict(sys.modules, {
+      "raylib_nb": fake_rl,
+      "openpilot.system.ui.lib.application": fake_app,
+      "openpilot.system.ui.lib.text_measure": fake_tm,
+    }):
+      from openpilot.apex.hud.widgets import ApexHudOverlays
+      ov = ApexHudOverlays()
+      rect = fake_rl.Rectangle(0, 0, 2160, 1080)  # comma 3X resolution
+
+      # Small model -> icon stays completely hidden
+      sm_small = {"modelV2": types.SimpleNamespace(big=False)}
+      ov._draw_big_model_icon(rect, sm_small)
+      self.assertEqual(len(circles), 0)
+      self.assertEqual(len(tris), 0)
+
+      # Big model active -> draws top-right medallion + 4-point spark (all triangles CCW on screen)
+      sm_big = {"modelV2": types.SimpleNamespace(big=True)}
+      ov._draw_big_model_icon(rect, sm_big)
+      self.assertEqual(len(circles), 4)
+      self.assertEqual(len(tris), 4)
+      for (x1, y1), (x2, y2), (x3, y3), _ in tris:
+        cross = (x2 - x1) * (y3 - y1) - (y2 - y1) * (x3 - x1)
+        self.assertLess(cross, 0.0, "raylib draw_triangle requires visual CCW winding")
 
 
 class TestJetlinkShadowUpgrade(unittest.TestCase):

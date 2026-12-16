@@ -346,11 +346,12 @@ class LongitudinalMpc:
     # and then treat that as a stopped car/obstacle at this new distance.
     lead_0_obstacle = lead_xv_0[:,0] + get_stopped_equivalence_factor(lead_xv_0[:,1])
     lead_1_obstacle = lead_xv_1[:,0] + get_stopped_equivalence_factor(lead_xv_1[:,1])
-    if apex.ENFORCE_FOLLOW:  # apex: Funnypilot 3.7.14 7.5 m stopped gap (+1.5 m over compiled 6.0 m)
+    if apex.ENFORCE_FOLLOW:  # apex: configurable stopped gap (default 4.5 m vs compiled 6.0 m)
+      extra_m = apex.stop_distance_extra_m()
       if radarstate.leadOne.present:
-        lead_0_obstacle = lead_0_obstacle - apex.FOLLOW_STOPPED_EXTRA_M
+        lead_0_obstacle = lead_0_obstacle - extra_m
       if radarstate.leadTwo.present:
-        lead_1_obstacle = lead_1_obstacle - apex.FOLLOW_STOPPED_EXTRA_M
+        lead_1_obstacle = lead_1_obstacle - extra_m
 
     x_obstacles = np.column_stack([lead_0_obstacle, lead_1_obstacle])
     self.source = MPC_SOURCES[np.argmin(x_obstacles[0])]

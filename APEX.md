@@ -19,7 +19,7 @@
 
 ### Longitudinal, Follow Distances & Speed Limit Assist
 - **Openpilot 1.0 Native Autospeed** — untouched planner + `BrakeAssist`.
-- **Exact Funnypilot 3.7.14 Follow Distances** — Aggressive `1.25 s`, Standard `1.60 s`, Relaxed `2.05 s`, `+0.35 s` low-speed cushion (`4..14 m/s`), `7.5 m` stopped gap, `relaxed jerk_factor = 2.0`.
+- **Funnypilot 3.7.14 Follow Distances + Realistic Stop Gap** — Aggressive `1.25 s`, Standard `1.60 s`, Relaxed `2.05 s`, `+0.35 s` low-speed cushion (`4..14 m/s`), `4.5 m` stopped gap (~1 car length, configurable via `stop_distance_m` in `/data/apex/config.json`), `relaxed jerk_factor = 2.0`.
 - **Fresh SET +2 mph & Retained RES Intent** (`cruise.py`).
 - **Exact Funnypilot Speed Limit Assist (SLA)** (`openpilot/apex/sla/`) — 6 s `preActive` arrow tap-to-adopt (adopts set speed unchanged, carries `%` offset across zones), predictive set-speed ramp ahead of slower/faster zones (arriving 3 s early, monotone latch, dropout grace, mid-ramp delta adjustment), coast-only pre-zone gas gate, supervised `pfeiferj/openpilot-mapd`, and offroad Wi-Fi map/model auto-updater.
 
@@ -28,7 +28,7 @@
 - **Silent Mid-Drive Model Swapping (`ShadowUpgrade`)** — runs big model in shadow for 40 frames (2 s) while the small model drives, then swaps seamlessly at the next calm window with zero alerting or disengaging. Fallback to small model is instantaneous and silent.
 
 ### Onroad HUD & Web UI
-- **Onroad HUD** (`openpilot/apex/hud/`): FunnyPilot Edge Glow (MADS-aware colors, breathing override, pulsing amber blinker & sliding red BSD side glows), 3D road-projected Follow-Distance Guide Bar, bottom-left CAN Brake-Lamp Status Dot, text-free SLA Speed Sign with 400 m countdown, top-right Jetlink status pill, and UI peace updates (quiet routine alerts, silent `speedTooHigh`, hidden `Offroad_UploadsIgnored`).
+- **Onroad HUD** (`openpilot/apex/hud/`, sized for comma 3X `2160×1080`): FunnyPilot Edge Glow (MADS-aware colors, breathing override, pulsing amber blinker & sliding red BSD side glows), 3D road-projected Follow-Distance Guide Bar, bottom-left CAN Brake-Lamp Status Dot, text-free SLA Speed Sign with 400 m countdown, minimal top-right Big-Model spark icon (shown only when a big model is active), and UI peace updates (quiet routine alerts, silent `speedTooHigh`, hidden `Offroad_UploadsIgnored`).
 - **Web Dashboard (`http://<device-ip>:8888`)** (`openpilot/apex/web/`): 100% Python stdlib HTTP + WebSocket server with Overview, Branch Flasher, Update Maps, Restart/Reboot, **Drives HLS Dashcam Viewer** (video playback, 1 Hz telemetry scrub ribbon, Save/Unsave protection wired into `deleter.py`, streamed `.tar` downloads, Delete), **WebSocket PTY Terminal**, and **Verify Diagnostics**.
 
 ## Quick Deploy to comma 3X (Zero On-Device Compile)

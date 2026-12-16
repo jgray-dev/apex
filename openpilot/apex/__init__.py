@@ -41,6 +41,7 @@ DEFAULT_CONFIG: dict[str, Any] = {
   "blinker_reengage_delay_s": 0.0,
   "sla_enabled": True,
   "sla_offset_pct": 0.0,
+  "stop_distance_m": 4.5,
   "jetlink_mode": "usb",        # "off" | "usb" | "ios"
   "jetlink_charge_phone": False,
   "jetlink_auto_upgrade": True,
@@ -182,14 +183,42 @@ class BrakeAssist:
 
 # ---------------------------------------------------------------------------
 # C1: Exact Funnypilot 3.7.14 follow distances & jerk factors
+#     (with realistic 4.5 m stopped gap now that BrakeAssist fixes braking)
 # ---------------------------------------------------------------------------
 FOLLOW_S = {0: 1.25, 1: 1.60, 2: 2.05}    # aggressive, standard, relaxed
 FOLLOW_LOW_SPEED_CUSHION_S = 0.35         # full below 4 m/s (~9 mph), gone by 14 m/s (~31 mph)
 FOLLOW_CUSHION_BP = (4.0, 14.0)
-STOP_DISTANCE_TARGET = 7.5                # Funnypilot 3.7.14 stopped gap (stock OP 1.0 = 6.0 m)
+STOP_DISTANCE_TARGET = 4.5                # ~14.8 ft (~1 car length bumper-to-bumper; stock OP 1.0 = 6.0 m)
 STOP_DISTANCE_STOCK = 6.0
-FOLLOW_STOPPED_EXTRA_M = STOP_DISTANCE_TARGET - STOP_DISTANCE_STOCK  # 1.5 m
+STOP_DISTANCE_MIN = 3.5
+STOP_DISTANCE_MAX = 8.0
+FOLLOW_STOPPED_EXTRA_M = STOP_DISTANCE_TARGET - STOP_DISTANCE_STOCK  # -1.5 m
 JERK_FACTORS = {0: 0.5, 1: 1.0, 2: 2.0}   # aggressive, standard, relaxed
+
+_stop_dist_cache: tuple[float, float] = (0.0, STOP_DISTANCE_TARGET)
+
+
+def stop_distance_m() -> float:
+  """Target stopped bumper-to-bumper gap (m), overridable via /data/apex/config.json."""
+  global _stop_dist_cache
+  import time
+  now = time.monotonic()
+  if now - _stop_dist_cache[0] < 5.0 and _stop_dist_cache[0] > 0.0:
+    return _stop_dist_cache[1]
+  val = STOP_DISTANCE_TARGET
+  try:
+    raw = load_config().get("stop_distance_m", STOP_DISTANCE_TARGET)
+    if isinstance(raw, (int, float)) and math.isfinite(raw):
+      val = max(STOP_DISTANCE_MIN, min(STOP_DISTANCE_MAX, float(raw)))
+  except Exception:
+    val = STOP_DISTANCE_TARGET
+  _stop_dist_cache = (now, val)
+  return val
+
+
+def stop_distance_extra_m() -> float:
+  """Delta relative to Openpilot 1.0's compiled STOP_DISTANCE (6.0 m). Negative = stop closer."""
+  return stop_distance_m() - STOP_DISTANCE_STOCK
 
 _PERSONALITY_NAMES = {"aggressive": 0, "standard": 1, "relaxed": 2}
 
@@ -222,4 +251,4 @@ def jerk_factor(personality: Any) -> float:
 def desired_follow_distance(v_ego: float, personality: Any) -> float:
   """Held steady-state following gap (m) for the 3D road-projected follow guide bar."""
   v = max(0.0, float(v_ego)) if math.isfinite(v_ego) else 0.0
-  return follow_time(personality, v) * v + STOP_DISTANCE_TARGET
+  return follow_time(personality, v) * v + stop_distance_m()

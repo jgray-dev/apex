@@ -22,10 +22,10 @@ See [APEX.md](APEX.md) for the full feature map, architecture, configuration opt
 - **No Driver Monitoring / No Seatbelt or TC-ESC-Off Disengagement** — `dmonitoringmodeld` runs only in Driver View; seatbelt and `espDisabled` disengagements are bypassed (`espActive` preserved).
 - **Closed-Loop Brake Verification (`BrakeAssist` v3)** — Lag-aware (`0.30s`) bounded closed-loop braking boost calibrated for 2021 Kia K5, running alongside Openpilot 1.0's native longitudinal & Autospeed.
 - **Tuned Lateral Filter Stack** — `KnotFilter`, `LatSmoother`, `BumpDamper`, `SteeringMotionCredit`, `OverrideGate` + `LatHandback`, `EpsTorqueGovernor`, `10 → 0 mph` low-speed torque taper, `0.30s` soft engage ramp, and post-blinker `ModelSettle` hold (stays off until the model path is consistent). Live `latAccelFactor` learning preserved.
-- **Funnypilot Follow Distances & Cruise UX** — `1.25 / 1.60 / 2.05 s` personalities with `+0.35 s` low-speed cushion, `7.5 m` stopped gap, fresh SET `+2 mph`, and retained RES intent.
+- **Funnypilot Follow Distances & Cruise UX** — `1.25 / 1.60 / 2.05 s` personalities with `+0.35 s` low-speed cushion, realistic `4.5 m` stopped gap (configurable via `stop_distance_m`), fresh SET `+2 mph`, and retained RES intent.
 - **Speed Limit Assist (SLA) + Offline OSM Maps** — 6 s `preActive` tap-to-adopt with `%` ratio carry, predictive deceleration ramp + coast-only gas gate, `pfeiferj/openpilot-mapd`, and offroad Wi-Fi map/model auto-updater.
 - **Jetlink v0.9.0 with Silent Mid-Drive Swapping** — Run big driving models on your phone over USB-C with `ShadowUpgrade` (40-frame shadow warmup + calm-window silent handover, zero alerts or chimes).
-- **HUD & Quiet Alerts** — MADS-aware Edge Glow + Blinker/BSD Side Glows, 3D Follow-Distance Guide Bar, CAN Brake-Lamp Status Dot (`TCS13.BrakeLight`), SLA sign, Jetlink pill, and quiet routine notices (all faults & critical alerts preserved).
+- **HUD & Quiet Alerts** — MADS-aware Edge Glow + Blinker/BSD Side Glows, 3D Follow-Distance Guide Bar, CAN Brake-Lamp Status Dot (`TCS13.BrakeLight`), SLA sign, minimal top-right Big-Model icon (shown only on big model, comma 3X `2160×1080`), and quiet routine notices (all faults & critical alerts preserved).
 - **On-Device Web UI (`http://<comma-ip>:8888`)** — Overview, Branch Flasher, Map Updater, Verify Diagnostics, live WebSocket Bash Terminal (xterm.js), and full HLS Drives Dashcam Viewer (1 Hz telemetry ribbon, Save/Unsave retention, `.tar` download, Delete).
 
 ## Verification & Deployment

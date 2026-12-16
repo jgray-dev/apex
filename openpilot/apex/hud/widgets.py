@@ -1,4 +1,4 @@
-"""Apex onroad HUD overlays: CAN Brake-Lamp Dot, SLA Speed Sign, Jetlink Pill, Quiet Alerts."""
+"""Apex onroad HUD overlays: CAN Brake-Lamp Dot, SLA Speed Sign, Big-Model Icon, Quiet Alerts."""
 from __future__ import annotations
 
 import math
@@ -42,7 +42,7 @@ def is_quiet_alert(alert_type: str, status: int) -> bool:
 
 
 class ApexHudOverlays:
-  """Draws the CAN brake-lamp dot, text-free SLA speed sign, and Jetlink status pill."""
+  """Draws the CAN brake-lamp dot, text-free SLA speed sign, and minimal big-model icon (comma 3X layout)."""
 
   def __init__(self):
     self._font_bold = gui_app.font(FontWeight.BOLD)
@@ -62,7 +62,7 @@ class ApexHudOverlays:
 
     self._draw_brake_dot(rect, sm, now)
     self._draw_sla_sign(rect, is_metric, now)
-    self._draw_jetlink_pill(rect)
+    self._draw_big_model_icon(rect, sm)
 
   def _draw_brake_dot(self, rect, sm, now: float) -> None:
     """Bottom-left longitudinal status dot: RED on real CAN TCS13.BrakeLight, GREEN on throttle, GRAY on coast."""
@@ -170,32 +170,62 @@ class ApexHudOverlays:
     except Exception:
       pass
 
-  def _draw_jetlink_pill(self, rect) -> None:
-    """Compact top-right Jetlink status pill (BIG + ms latency / SMALL / connecting)."""
+  def _draw_big_model_icon(self, rect, sm) -> None:
+    """Minimal top-right big-model icon (comma 3X 2160x1080): hidden on small model,
+    crisp 4-point cyan-mint spark medallion when a big model is actively driving."""
     try:
-      st = self._jetlink_feed.snapshot()
-      if st.state == "off":
+      big_active = False
+      try:
+        big_active = bool(getattr(sm["modelV2"], "big", False))
+      except Exception:
+        big_active = False
+      if not big_active:
+        st = self._jetlink_feed.snapshot()
+        big_active = st.state == "active"
+      if not big_active:
         return
 
-      if st.state == "active":
-        dot = rl.Color(0x30, 0xD1, 0x58, 255)
-        label = f"BIG  {st.latency_ms:.0f}ms" if st.latency_ms is not None else "BIG"
-      elif st.state in ("ready", "connecting", "connected"):
-        dot = rl.Color(0xFF, 0xB4, 0x54, 255)
-        label = "BIG READY" if st.state == "ready" else "JETLINK"
-      else:
-        dot = rl.Color(0x8E, 0x96, 0x9E, 220)
-        label = "SMALL"
+      # Top-right corner of comma 3X display, mirroring the bottom-left brake dot medallion
+      cx = float(rect.x + rect.width - 88.0)
+      cy = float(rect.y + 88.0)
+      # Dark translucent medallion + subtle cyan-mint halo
+      rl.draw_circle_v(rl.Vector2(cx, cy), 34.0, rl.Color(12, 14, 18, 175))
+      rl.draw_circle_v(rl.Vector2(cx, cy), 31.0, rl.Color(0x5C, 0xE1, 0xE6, 48))
+      rl.draw_circle_v(rl.Vector2(cx, cy), 28.0, rl.Color(12, 14, 18, 185))
 
-      tw = measure_text_cached(self._font_semi, label, 28).x
-      pw = max(175.0, tw + 74.0)
-      ph = 56.0
-      px = rect.x + rect.width - pw - 56.0
-      py = rect.y + 46.0
-      pill = rl.Rectangle(px, py, pw, ph)
-      rl.draw_rectangle_rounded(pill, 0.9, 12, rl.Color(15, 16, 22, 200))
-      rl.draw_rectangle_rounded_lines_ex(pill, 0.9, 12, 2, rl.Color(255, 255, 255, 45))
-      rl.draw_circle_v(rl.Vector2(px + 28, py + ph / 2), 8.0, dot)
-      rl.draw_text_ex(self._font_semi, label, rl.Vector2(px + 48, py + 14), 28, 0, rl.WHITE)
+      # Crisp 4-point neural star / spark (pure vector, zero text clutter)
+      spark = rl.Color(0x6E, 0xF3, 0xD6, 245)
+      outer = 17.0
+      waist = 4.5
+      # Top point
+      rl.draw_triangle(
+        rl.Vector2(cx, cy - outer),
+        rl.Vector2(cx - waist, cy),
+        rl.Vector2(cx + waist, cy),
+        spark,
+      )
+      # Bottom point
+      rl.draw_triangle(
+        rl.Vector2(cx - waist, cy),
+        rl.Vector2(cx, cy + outer),
+        rl.Vector2(cx + waist, cy),
+        spark,
+      )
+      # Left point
+      rl.draw_triangle(
+        rl.Vector2(cx - outer, cy),
+        rl.Vector2(cx, cy + waist),
+        rl.Vector2(cx, cy - waist),
+        spark,
+      )
+      # Right point
+      rl.draw_triangle(
+        rl.Vector2(cx + outer, cy),
+        rl.Vector2(cx, cy - waist),
+        rl.Vector2(cx, cy + waist),
+        spark,
+      )
+      # Bright core glint
+      rl.draw_circle_v(rl.Vector2(cx, cy), 3.2, rl.Color(245, 255, 252, 255))
     except Exception:
       pass
