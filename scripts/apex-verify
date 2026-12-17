@@ -54,7 +54,8 @@ hooks=(
   "opendbc_repo/opendbc/car/hyundai/values.py:MANDO_RADAR"
   "opendbc_repo/opendbc/car/hyundai/carcontroller.py:not CS.out.brakePressed"
   "opendbc_repo/opendbc/car/hyundai/carstate.py:_apex_brake_pub"
-  "opendbc_repo/opendbc/safety/modes/hyundai.h:ALT_EXP_MADS"
+  "opendbc_repo/opendbc/safety/modes/hyundai_common.h:ALT_EXP_MADS"
+  "opendbc_repo/opendbc/safety/safety.h:hyundai_lfa_button_check"
   "launch_chffrplus.sh:jetlink_repo/jetlink"
 )
 for spec in "${hooks[@]}"; do
@@ -133,7 +134,7 @@ if ! cmp -s /tmp/apex_safety_sha.$$ panda/board/obj/apex_safety.sha256; then
 fi
 rm -f /tmp/apex_safety_sha.$$
 if "$PY" -c "import cffi" >/dev/null 2>&1 && command -v cc >/dev/null 2>&1; then
-  (cd opendbc_repo && PYTHONPATH="$PWD" "$PY" -m unittest opendbc.safety.tests.test_hyundai_mads)
+  (cd opendbc_repo && SAFETY_UBSAN_TRAP=1 PYTHONPATH="$PWD" "$PY" -m unittest opendbc.safety.tests.test_hyundai_mads)
   rm -f opendbc_repo/opendbc/safety/tests/libsafety/tmp*.os
 else
   echo "    no cffi or cc here, safety tests skipped"

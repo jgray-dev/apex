@@ -10,7 +10,7 @@ Read this before modifying code or shipping a release. Every item below comes fr
 2. **Import-check every modified module, not just `py_compile`.**
    - *Incident (`4b49418` → `2434b79`):* Added `apex.QUIET_ALERTS` in `openpilot/selfdrive/selfdrived/events.py` without `import openpilot.apex as apex`. `py_compile` passed (valid syntax), unit tests passed (didn't import `events.py`), and `manager.py` crashed on import at boot (`NameError`), leaving the comma 3X stuck on the boot logo with `:8888` unreachable.
    - *Rule:* Never rely on `py_compile` alone. Before pushing, actually import `openpilot.system.manager.manager`, `openpilot.selfdrive.selfdrived.events`, and every modified Python module (using the repo's `uv`/venv Python), or run a linter (`ruff`/`pyflakes`) that catches undefined names (`F821`).
-3. **Run `./scripts/apex-verify`** and confirm 0 failures and `prebuilt` intact.
+3. **Run `./scripts/apex-verify`** and confirm 0 failures and `prebuilt` intact. Run it on the comma too (from a copy outside `/data/openpilot`): only there are the real imports checked.
 4. **Never break zero-compile (`prebuilt`).**
    - Do not edit `cereal/*.capnp`, `common/params_keys.h`, or C++ files that require on-device SCons builds.
    - Keep `prebuilt` present in the repo root.
@@ -24,8 +24,12 @@ Read this before modifying code or shipping a release. Every item below comes fr
    - Flashing Panda app firmware must go through `panda/python/legacy_spi.py` (`migrate_legacy_tres_firmware`) when the new bootstub protocol doesn't answer.
    - Always keep `panda/python/legacy_spi.py` and the fallback in `openpilot/selfdrive/pandad/pandad.py` committed.
 2. **Panda + Python MADS state must never diverge.**
-   - With Alpha Longitudinal enabled, Panda does not read the K5 LFA button (`0x391`) — it only latches lateral permission on Main or SET/RES. Python (`openpilot/apex/mads.py`) must not arm lateral via LFA until Panda has latched (`_panda_lat`), or Panda will silently block `LKAS11` and trigger `steerTempUnavailable`.
+   - *Incident (first test drive of `1.0.0`):* Python armed steering on an LFA press that Panda never latched. Panda blocked every `LKAS11`, the EPS faulted, and the driver got "TAKE CONTROL".
+   - *Rule:* every path that arms lateral in `openpilot/apex/mads.py` needs a matching latch in `opendbc_repo/opendbc/safety/modes/hyundai_common.h`, with a test on both sides (`test_hyundai_mads.py`, `test_apex.py`).
+   - The LFA button is `0x391` bit 4. It is not on Panda's RX check list, so it is read in `rx_hook_copy` (`safety.h`), not in the normal RX hook.
    - `controlsd` must never write back to `/dev/shm/apex_mads` (that defeats the 0.5 s staleness check if `selfdrived` dies).
+3. **After any change under `opendbc_repo/opendbc/safety/` (or `panda/board/`), rebuild the firmware with `scripts/apex-build-panda` and commit the result.** The device flashes the prebuilt binary, so a header change alone does nothing. `apex-verify` compares the source hash.
+4. **Never restart the comma or toggle Alpha Longitudinal with the ignition on.** The K5 latches a cruise fault until the car itself is restarted.
 
 ## Deployment & Web UI Rules
 
