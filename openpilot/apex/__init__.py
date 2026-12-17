@@ -11,7 +11,7 @@ import os
 from pathlib import Path
 from typing import Any
 
-APEX_VERSION = "1.0.6"
+APEX_VERSION = "1.0.7"
 
 # Core feature switches
 IGNORE_SEATBELT = True          # seatbelt unlatched never disengages or blocks
@@ -24,6 +24,7 @@ ENFORCE_FOLLOW = True           # Funnypilot 3.7.14 follow distances & jerk fact
 FRESH_SET_PLUS_2MPH = True      # +2 mph on fresh SET; retained RES intent
 SLA_ENABLED = True              # Funnypilot Speed Limit Assist (tap-to-adopt + predictive ramp)
 JETLINK_ENABLED = True          # Jetlink phone big models + silent mid-drive ShadowUpgrade
+ALERT_VOLUME = 0.4              # every comma sound, takeover alarms included, at 40% of stock volume
 QUIET_ALERTS = True             # UI peace updates (quiet routine alerts, soft speedTooHigh, hide UploadsIgnored)
 
 # Panda safety alternative_experience bit for hardware MADS lateral permission

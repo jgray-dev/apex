@@ -4,6 +4,7 @@ import time
 import wave
 
 
+from openpilot import apex
 from openpilot.cereal import log, messaging
 from openpilot.common.basedir import BASEDIR
 from openpilot.common.filter_simple import FirstOrderFilter
@@ -130,7 +131,7 @@ class Soundd:
           self.pending_stop = False
           break
 
-    return ret * self.current_volume
+    return ret * self.current_volume * apex.ALERT_VOLUME  # apex: applied last, ambient scaling and alarm ramp still work
 
   def callback(self, data_out: np.ndarray, frames: int, time, status) -> None:
     if status:

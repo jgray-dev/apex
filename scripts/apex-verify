@@ -34,6 +34,7 @@ hooks=(
   "openpilot/selfdrive/selfdrived/selfdrived.py:MadsController"
   "openpilot/selfdrive/selfdrived/selfdrived.py:jetlink_swaps"
   "openpilot/selfdrive/selfdrived/events.py:speedTooHigh"
+  "openpilot/selfdrive/ui/soundd.py:apex.ALERT_VOLUME"
   "openpilot/selfdrive/controls/controlsd.py:apex_brake"
   "openpilot/selfdrive/controls/controlsd.py:blinker_pause"
   "openpilot/selfdrive/controls/controlsd.py:knot_filter"
@@ -83,6 +84,7 @@ echo "==> Byte-compiling all Apex & modified Python modules"
   openpilot/selfdrive/monitoring/dmonitoringd.py \
   openpilot/selfdrive/selfdrived/selfdrived.py \
   openpilot/selfdrive/selfdrived/events.py \
+  openpilot/selfdrive/ui/soundd.py \
   openpilot/selfdrive/controls/controlsd.py \
   openpilot/selfdrive/controls/plannerd.py \
   openpilot/selfdrive/controls/lib/latcontrol_torque.py \
@@ -117,7 +119,7 @@ if PYTHONPATH="$PWD" "$PY" -c "import msgq" >/dev/null 2>&1; then
 import importlib
 for m in ("system.manager.manager", "system.manager.process_config", "selfdrive.selfdrived.events", "selfdrive.selfdrived.selfdrived",
           "selfdrive.controls.controlsd", "selfdrive.controls.plannerd", "selfdrive.car.card", "selfdrive.modeld.modeld",
-          "selfdrive.pandad.pandad", "selfdrive.monitoring.dmonitoringd", "selfdrive.ui.ui", "system.loggerd.deleter",
+          "selfdrive.pandad.pandad", "selfdrive.monitoring.dmonitoringd", "selfdrive.ui.ui", "selfdrive.ui.soundd", "system.loggerd.deleter",
           "system.loggerd.uploader", "system.hardware.hardwared", "apex.mads", "apex.lane_change", "apex.dm_stub", "apex.models_ui", "apex.hud",
           "apex.web.webserver", "apex.sla.mapd_manager", "apex.sla.auto_updater", "apex.jetlink.adapter", "apex.jetlink.upgrade"):
   importlib.import_module("openpilot." + m)

@@ -344,6 +344,21 @@ class TestDashIcon(unittest.TestCase):
         self.assertEqual(cp.vl["LKAS11"]["CF_Lkas_ActToi"], int(steering))
 
 
+class TestAlertVolume(unittest.TestCase):
+  def test_every_sound_is_turned_down(self):
+    try:
+      from openpilot.selfdrive.ui import soundd
+    except ImportError as e:
+      self.skipTest(f"needs the comma: {e}")
+    s = soundd.Soundd()
+    for alert in soundd.sound_list:
+      with self.subTest(alert=alert):
+        s.current_alert = s.current_sound = alert
+        s.current_sound_frame, s.current_volume = 0, 1.0
+        n = len(s.loaded_sounds[alert])
+        self.assertAlmostEqual(float(np.abs(s.get_sound_data(n)).max()), 0.4 * float(np.abs(s.loaded_sounds[alert]).max()), places=5)
+
+
 class TestMadsController(unittest.TestCase):
   def test_mads_independent_axes_and_lkas_toggle(self):
     from opendbc.car.structs import car
