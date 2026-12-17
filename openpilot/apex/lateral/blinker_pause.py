@@ -2,7 +2,7 @@
 
 Pauses lateral when a single blinker turns on below the configured speed threshold and
 keeps steering OFF after the blinker turns off until ModelSettle confirms overlapping
-model plans agree (min 0.30 s / 6 consistent frames) or the 0.67 s comfort timeout expires.
+model plans have agreed with each other and with the wheel for 1.0 s. A 5 s timeout stops it staying off forever.
 """
 from __future__ import annotations
 
@@ -14,7 +14,7 @@ from openpilot.apex import load_config
 from openpilot.apex.lateral.model_settle import MIN_SETTLE_SECONDS, ModelSettle
 from openpilot.common.constants import CV
 
-FALLBACK_SECONDS = 0.67
+FALLBACK_SECONDS = 5.0
 
 
 class BlinkerPauseLateral:

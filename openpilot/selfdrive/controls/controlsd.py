@@ -135,6 +135,8 @@ class Controls:
       measured_curvature=self.curvature,
     ) if lat_wanted else (self.blinker_pause.reset() or False)
     CC.latActive = bool(lat_wanted and not blinker_paused)
+    if blinker_paused:
+      self.apex_ramp.after_pause()
     CC.longActive = CC.enabled and not any(e.overrideLongitudinal for e in self.sm['onroadEvents']) and self.CP.openpilotLongitudinalControl
 
     actuators = CC.actuators
@@ -181,16 +183,18 @@ class Controls:
     self.desired_curvature, curvature_limited = clip_curvature(CS.vEgo, self.desired_curvature, new_desired_curvature, lp.roll)
 
     actuators.curvature = self.desired_curvature
+    # apex: no integrator windup while the ramp holds torque back
+    steer_limited = self.steer_limited_by_safety or self.apex_ramp.scale < 1.0
     if isinstance(self.LaC, LatControlTorque):
       steer, lateral_output, lac_log = self.LaC.update(CC.latActive, CS, self.VM, lp,
-                                                       self.steer_limited_by_safety, self.desired_curvature,
+                                                       steer_limited, self.desired_curvature,
                                                        curvature_limited, lat_delay,
                                                        calibrated_pose=self.calibrated_pose)
     else:
       steer, lateral_output, lac_log = self.LaC.update(CC.latActive, CS, self.VM, lp,
-                                                       self.steer_limited_by_safety, self.desired_curvature,
+                                                       steer_limited, self.desired_curvature,
                                                        curvature_limited, lat_delay)
-    # apex: 0.3s soft engage ramp + 10->0 mph low-speed torque taper
+    # apex: soft engage ramp + 10->0 mph low-speed torque taper
     ramp_scale = self.apex_ramp.update(CC.latActive)
     taper_scale = apex.torque_taper_scale(CS.vEgo)
     actuators.torque = float(steer * ramp_scale * taper_scale)

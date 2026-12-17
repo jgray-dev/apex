@@ -89,13 +89,28 @@ class TestApexCorePrimitives(unittest.TestCase):
       out_hard = ba.update(-3.2, a_ego=-1.0, v_ego=20.0, active=True, pedal=False, stopping=False)
     self.assertGreaterEqual(out_hard, -3.5)
 
+  def test_blinker_resume_ramp_1_5s(self):
+    ramp = apex.TorqueRamp(0.01)
+    ramp.after_pause()
+    ramp.update(False)
+    for _ in range(75):
+      ramp.update(True)
+    self.assertAlmostEqual(ramp.scale, 0.5, places=2)
+    for _ in range(80):
+      ramp.update(True)
+    self.assertEqual(ramp.scale, 1.0)
+    ramp.update(False)  # the next plain engage is quick again
+    for _ in range(31):
+      ramp.update(True)
+    self.assertEqual(ramp.scale, 1.0)
+
   def test_follow_distances(self):
-    # 14-18 m/s: funnypilot's exact 1.25 / 1.60 / 2.05, and 20% closer from 27 m/s on
+    # 14 m/s: funnypilot's exact 1.25 / 1.60 / 2.05, and 32% closer from 27 m/s on
     for personality, t in ((0, 1.25), (1, 1.60), (2, 2.05)):
-      self.assertAlmostEqual(apex.follow_time(personality, 16.0), t)
-      self.assertAlmostEqual(apex.follow_time(personality, 22.5), t * 0.9)
-      self.assertAlmostEqual(apex.follow_time(personality, 27.0), t * 0.8)
-      self.assertAlmostEqual(apex.follow_time(personality, 40.0), t * 0.8)
+      self.assertAlmostEqual(apex.follow_time(personality, 14.0), t)
+      self.assertAlmostEqual(apex.follow_time(personality, 20.5), t * 0.84)
+      self.assertAlmostEqual(apex.follow_time(personality, 27.0), t * 0.68)
+      self.assertAlmostEqual(apex.follow_time(personality, 40.0), t * 0.68)
       # the gap itself never shrinks while speeding up
       gaps = [apex.desired_follow_distance(v, personality) for v in np.arange(0.0, 45.0, 0.1)]
       self.assertTrue(np.all(np.diff(gaps) > 0.0))
@@ -106,7 +121,7 @@ class TestApexCorePrimitives(unittest.TestCase):
     # Midpoint (9 m/s): +0.175 s
     self.assertAlmostEqual(apex.follow_time(1, 9.0), 1.775)
     # DynamicEnum-like object never crashes
-    self.assertAlmostEqual(apex.follow_time(_DummyEnum(2, "relaxed"), 16.0), 2.05)
+    self.assertAlmostEqual(apex.follow_time(_DummyEnum(2, "relaxed"), 14.0), 2.05)
     # Jerk factors
     self.assertEqual(apex.jerk_factor(0), 0.5)
     self.assertEqual(apex.jerk_factor(1), 1.0)
@@ -203,11 +218,12 @@ class TestModelSettleAndBlinkerPause(unittest.TestCase):
   def test_model_settle_requires_consistent_frames(self):
     ms = ModelSettle()
     m = self._make_model(0.0, 0.0)
-    settled = False
-    for i in range(8):
+    settled = []
+    for i in range(22):
       t = 10.0 + i * 0.05
-      settled = ms.update(m, now=t, received=t, stamp=int(t * 1e9), valid=True, speed=15.0, measured_curvature=0.0)
-    self.assertTrue(settled)
+      settled.append(ms.update(m, now=t, received=t, stamp=int(t * 1e9), valid=True, speed=15.0, measured_curvature=0.0))
+    self.assertFalse(any(settled[:20]))  # 1.0 s of agreement first
+    self.assertTrue(settled[-1])
 
   def test_blinker_pause_stays_off_until_model_consistent(self):
     from openpilot.apex.lateral.blinker_pause import BlinkerPauseLateral
@@ -218,18 +234,37 @@ class TestModelSettleAndBlinkerPause(unittest.TestCase):
     m = self._make_model(0.0, 0.0)
     cs_blink = types.SimpleNamespace(leftBlinker=True, rightBlinker=False, vEgo=15.0)
     self.assertTrue(bp.update(cs_blink, model=m, now=1.0, received=1.0, stamp=100, valid=True, measured_curvature=0.0))
-    # Blinker turns off: stays paused while model settles (< 0.30 s)
+    # Blinker turns off: stays paused while model settles
     cs_off = types.SimpleNamespace(leftBlinker=False, rightBlinker=False, vEgo=15.0)
     self.assertTrue(bp.update(cs_off, model=m, now=1.05, received=1.05, stamp=105, valid=True, measured_curvature=0.0))
-    # After 7 consistent 20 Hz frames (>= 0.30 s), releases with reason='model'
+    # Releases with reason='model' only after 1.0 s of consistent 20 Hz frames
     paused = True
-    for i in range(2, 10):
+    for i in range(2, 40):
       t = 1.0 + i * 0.05
       paused = bp.update(cs_off, model=m, now=t, received=t, stamp=int(t * 1e9), valid=True, measured_curvature=0.0)
       if not paused:
         break
     self.assertFalse(paused)
     self.assertEqual(bp.release_reason, "model")
+    self.assertGreaterEqual(t, 2.05 - 1e-9)
+
+  def test_blinker_pause_waits_out_a_model_that_disagrees(self):
+    from openpilot.apex.lateral.blinker_pause import BlinkerPauseLateral
+    bp = BlinkerPauseLateral()
+    bp.refresh_config = lambda force=False: None
+    bp.enabled, bp.min_speed_ms, bp.reengage_delay = True, 30.0, 0.0
+    m = self._make_model(0.01)  # asks for a turn the wheel is not making
+    cs = types.SimpleNamespace(leftBlinker=True, rightBlinker=False, vEgo=15.0)
+
+    def step(t):
+      return bp.update(cs, model=m, now=t, received=t, stamp=int(t * 1e9), valid=True, measured_curvature=0.0)
+
+    self.assertTrue(step(1.0))
+    cs.leftBlinker = False
+    for i in range(1, 100):
+      self.assertTrue(step(1.0 + i * 0.05))
+    self.assertFalse(step(6.1))
+    self.assertEqual(bp.release_reason, "timeout")
 
 
 class TestAutoLaneChange(unittest.TestCase):

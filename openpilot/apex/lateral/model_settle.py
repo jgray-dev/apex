@@ -6,7 +6,7 @@ Repeated/stale frames cannot satisfy the dwell. A stable curved path is valid.
 from collections import deque
 import math
 
-MIN_SETTLE_SECONDS = 0.30
+MIN_SETTLE_SECONDS = 1.0
 MAX_MODEL_AGE = 0.15
 MAX_ACCEL_SPREAD = 0.35  # m/s² disagreement across overlapping plans, not only adjacent frames
 MAX_HANDOVER_ERROR = 0.5  # m/s² between the action and current measured turn

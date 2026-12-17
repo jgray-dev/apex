@@ -11,7 +11,7 @@ import os
 from pathlib import Path
 from typing import Any
 
-APEX_VERSION = "1.0.7"
+APEX_VERSION = "1.0.8"
 
 # Core feature switches
 IGNORE_SEATBELT = True          # seatbelt unlatched never disengages or blocks
@@ -96,21 +96,30 @@ def torque_taper_scale(v_ego: float) -> float:
 
 
 # ---------------------------------------------------------------------------
-# B2: 0.3 s soft lateral engage ramp (paired with Funnypilot ModelSettle pause)
+# B2: soft lateral engage ramp: 0.3 s on engage, 1.5 s coming back from a blinker pause
 # ---------------------------------------------------------------------------
 SOFT_ENGAGE_RAMP_S = 0.30
+BLINKER_RESUME_RAMP_S = 1.5
 
 
 class TorqueRamp:
-  """Ramps lateral torque 0 -> 1 over 0.30 s whenever lateral engages or returns from pause."""
+  """Ramps lateral torque 0 -> 1 whenever lateral engages, more slowly after a blinker pause."""
 
-  def __init__(self, dt: float, ramp_s: float = SOFT_ENGAGE_RAMP_S):
+  def __init__(self, dt: float, ramp_s: float = SOFT_ENGAGE_RAMP_S, resume_s: float = BLINKER_RESUME_RAMP_S):
     self.step = dt / max(ramp_s, 1e-3)
+    self.resume_step = dt / max(resume_s, 1e-3)
     self.scale = 0.0
+    self.resuming = False
+
+  def after_pause(self) -> None:
+    """The next ramp up is the slow one."""
+    self.resuming = True
 
   def update(self, lat_active: bool) -> float:
     if lat_active:
-      self.scale = min(1.0, self.scale + self.step)
+      self.scale = min(1.0, self.scale + (self.resume_step if self.resuming else self.step))
+      if self.scale >= 1.0 - 1e-9:
+        self.scale, self.resuming = 1.0, False
     else:
       self.scale = 0.0
     return self.scale
@@ -182,14 +191,14 @@ class BrakeAssist:
 
 
 # ---------------------------------------------------------------------------
-# C1: Funnypilot 3.7.14 follow distances & jerk factors, 20% closer on the highway
+# C1: Funnypilot 3.7.14 follow distances & jerk factors, 32% closer on the highway
 #     (with realistic 4.5 m stopped gap now that BrakeAssist fixes braking)
 # ---------------------------------------------------------------------------
 FOLLOW_S = {0: 1.25, 1: 1.60, 2: 2.05}    # aggressive, standard, relaxed
 FOLLOW_LOW_SPEED_CUSHION_S = 0.35         # full below 4 m/s (~9 mph), gone by 14 m/s (~31 mph)
 FOLLOW_CUSHION_BP = (4.0, 14.0)
-FOLLOW_HIGHWAY_SCALE = 0.8                # 1.00 / 1.28 / 1.64 s: from 18 m/s (~40 mph) on, all of it at 27 m/s (~60 mph)
-FOLLOW_HIGHWAY_BP = (18.0, 27.0)
+FOLLOW_HIGHWAY_SCALE = 0.68               # 0.85 / 1.09 / 1.39 s: from 14 m/s (~31 mph) on, all of it at 27 m/s (~60 mph)
+FOLLOW_HIGHWAY_BP = (14.0, 27.0)
 STOP_DISTANCE_TARGET = 4.5                # ~14.8 ft (~1 car length bumper-to-bumper; stock OP 1.0 = 6.0 m)
 STOP_DISTANCE_STOCK = 6.0
 STOP_DISTANCE_MIN = 3.5
