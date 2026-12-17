@@ -237,7 +237,6 @@ class TestMadsController(unittest.TestCase):
     cp = types.SimpleNamespace(passive=False)
     mc = MadsController(cp)
     mc.feature_enabled = True
-    mc.main_enables_lat = True
 
     def make_cs(*, main=True, gear=GearShifter.drive, door=False, lkas_press=False):
       btns = [types.SimpleNamespace(type=ButtonType.lkas, pressed=True)] if lkas_press else []
@@ -253,8 +252,14 @@ class TestMadsController(unittest.TestCase):
         parkingBrake=False,
       )
 
-    # Main turns ON -> MADS lateral enabled & active even while cruise (long) is OFF
+    # Neither Main nor engaging ACC turns steering on
     en, act, paused = mc.update(make_cs(main=True), selfdrive_enabled=False, selfdrive_active=False, initialized=True)
+    self.assertEqual((en, act, paused), (False, False, False))
+    en, act, paused = mc.update(make_cs(main=True), selfdrive_enabled=True, selfdrive_active=True, initialized=True)
+    self.assertEqual((en, act, paused), (False, False, False))
+
+    # LKAS button turns it on, also with ACC off
+    en, act, paused = mc.update(make_cs(main=True, lkas_press=True), selfdrive_enabled=False, selfdrive_active=False, initialized=True)
     self.assertEqual((en, act, paused), (True, True, False))
 
     # Reverse gear -> silently pauses, auto-resumes back in Drive
@@ -275,25 +280,14 @@ class TestMadsController(unittest.TestCase):
     en, act, paused = mc.update(make_cs(main=False), False, False, True)
     self.assertEqual((en, act, paused), (False, False, False))
 
-    # OP-longitudinal never auto-arms on TCS13.ACCEnable==0 without explicit Main/LKAS/ACC press
-    cp_op = types.SimpleNamespace(passive=False, openpilotLongitudinalControl=True)
-    mc_op = MadsController(cp_op)
-    mc_op.feature_enabled = True
-    en, act, paused = mc_op.update(make_cs(main=True), False, False, True)
-    self.assertEqual((en, act, paused), (False, False, False))
-    cs_main_btn = make_cs(main=True)
-    cs_main_btn.buttonEvents = [types.SimpleNamespace(type=ButtonType.mainCruise, pressed=True)]
-    en, act, paused = mc_op.update(cs_main_btn, False, False, True)
-    self.assertEqual((en, act, paused), (True, True, False))
-
   def _mads(self, op_long=False, main=True):
     """A controller and a step(), from a car that's on with Cruise Main as given."""
     from opendbc.car.structs import car
     from openpilot.apex.mads import MadsController
     Gear, Btn = car.CarState.GearShifter, car.CarState.ButtonEvent.Type
     mc = MadsController(types.SimpleNamespace(passive=False, openpilotLongitudinalControl=op_long))
-    mc.feature_enabled = mc.main_enables_lat = True
-    state = dict(main=main, long=False, eps_temp=False)
+    mc.feature_enabled = True
+    state = dict(main=main, long=False, eps_temp=False, gear="drive", door=False)
 
     def step(press=None, n=1, initialized=True, hard=False, soft=False, no_entry=False, **changes):
       state.update(changes)
@@ -301,8 +295,8 @@ class TestMadsController(unittest.TestCase):
         btns = [types.SimpleNamespace(type=getattr(Btn, press), pressed=True)] if press and i == 0 else []
         cs = types.SimpleNamespace(
           cruiseState=types.SimpleNamespace(available=state["main"]), buttonEvents=btns,
-          steerFaultPermanent=False, steerFaultTemporary=state["eps_temp"], canValid=True, gearShifter=Gear.drive,
-          doorOpen=False, brakeHoldActive=False, parkingBrake=False)
+          steerFaultPermanent=False, steerFaultTemporary=state["eps_temp"], canValid=True, gearShifter=getattr(Gear, state["gear"]),
+          doorOpen=state["door"], brakeHoldActive=False, parkingBrake=False)
         out = mc.update(cs, state["long"], state["long"], initialized, hard_blocked=hard, soft_blocked=soft, no_entry=no_entry)
         if press and i == 0:
           step.refused = mc.refused
@@ -320,13 +314,37 @@ class TestMadsController(unittest.TestCase):
         self.assertFalse(step(n=500))
         self.assertTrue(step("lkas"))
 
-  def test_mads_lfa_off_survives_engaging_acc(self):
+  def test_mads_steering_and_acc_are_independent(self):
+    with mock.patch.object(apex, "load_config", return_value={"mads_enabled": True, "mads_main_enables_lat": True}), \
+         mock.patch("openpilot.apex.mads.load_config", return_value={"mads_enabled": True, "mads_main_enables_lat": True}):
+      for op_long in (False, True):
+        with self.subTest(op_long=op_long):               # the old config key is still on the device, and means nothing
+          step = self._mads(op_long, main=False)
+          self.assertFalse(step(main=True, n=10))
+          self.assertFalse(step("mainCruise", n=10))
+          self.assertFalse(step(long=True, n=500))        # ACC alone
+          self.assertTrue(step("lkas", n=10))             # both
+          self.assertTrue(step(long=False, n=500))        # steering alone
+          self.assertTrue(step(long=True, n=10))
+          self.assertFalse(step("lkas", n=10))            # ACC alone again
+          self.assertFalse(step(long=False, n=10))
+          self.assertFalse(step(long=True, n=10))
+          self.assertTrue(step("lkas"))
+          self.assertFalse(step(main=False, long=False))  # the panda drops its latch with Main too
+          self.assertFalse(step(main=True, n=10))
+
+  def test_mads_park(self):
     step = self._mads()
-    self.assertTrue(step())
-    self.assertFalse(step("lkas"))
-    self.assertFalse(step(long=True, n=10))
+    self.assertFalse(step("lkas", gear="park", n=10))     # nothing happens, and nothing to say about it
+    self.assertFalse(step.refused)
+    self.assertFalse(step(gear="drive", n=10))
     self.assertTrue(step("lkas"))
-    self.assertTrue(step(long=False, n=10))
+    self.assertFalse(step(gear="reverse", n=10))          # a pause
+    self.assertFalse(step(gear="neutral", n=10))
+    self.assertTrue(step(gear="drive"))
+    self.assertFalse(step(gear="park", n=10))             # off
+    self.assertFalse(step(gear="drive", n=10))
+    self.assertTrue(step("lkas"))
 
   def test_mads_refused_press_is_reported(self):
     step = self._mads(main=False)
@@ -339,34 +357,62 @@ class TestMadsController(unittest.TestCase):
 
   def test_mads_soft_fault_grace(self):
     step = self._mads()
-    self.assertTrue(step())
+    self.assertTrue(step("lkas"))
     self.assertTrue(step(soft=True, no_entry=True, n=20))     # a blip never costs the driver steering
     self.assertTrue(step())
     self.assertTrue(step(soft=True, no_entry=True, n=299))
     self.assertFalse(step(soft=True, no_entry=True))          # 3 s of it does
-    self.assertFalse(step(n=500))                             # and Main still being on doesn't bring it back
+    self.assertFalse(step(n=500))                             # and it stays off until a press
     self.assertTrue(step("lkas"))
 
   def test_mads_soft_fault_after_acc_timed_out(self):
     step = self._mads()
-    self.assertTrue(step(long=True, n=10))
+    self.assertTrue(step("lkas", long=True, n=10))
     self.assertFalse(step(long=False, soft=True, no_entry=True))
 
   def test_mads_hard_fault_needs_a_press(self):
     step = self._mads()
-    self.assertTrue(step())
+    self.assertTrue(step("lkas"))
     self.assertFalse(step(hard=True, no_entry=True))
     self.assertFalse(step(n=500))
-    self.assertTrue(step(long=True, n=5))                     # engaging ACC is a press too
-    step = self._mads()
-    self.assertFalse(step(hard=True, no_entry=True, n=50))    # a fault before it ever steered costs nothing
-    self.assertTrue(step())
+    self.assertFalse(step(long=True, n=5))
+    self.assertTrue(step("lkas"))
 
   def test_mads_driver_eps_cutout_resumes(self):
     step = self._mads()
-    self.assertTrue(step())
+    self.assertTrue(step("lkas"))
     self.assertFalse(step(eps_temp=True, n=100))
     self.assertTrue(step(eps_temp=False))
+
+  def test_lateral_only_alerts(self):
+    """Parked or paused steering never shows a take-over alert, a real fault still does."""
+    try:
+      from openpilot.selfdrive.selfdrived import selfdrived as sd
+    except ImportError as e:
+      self.skipTest(f"needs the comma: {e}")
+    from opendbc.car.structs import car
+    from openpilot.selfdrive.selfdrived.alertmanager import AlertManager
+    from openpilot.selfdrive.selfdrived.events import Events
+    from openpilot.selfdrive.selfdrived.state import StateMachine
+
+    def alert(gear, *events, refused=False):
+      d = object.__new__(sd.SelfdriveD)
+      d.CP, d.sm, d.is_metric = car.CarParams.new_message(), types.SimpleNamespace(frame=1), False
+      d.state_machine, d.AM, d.events, d.enabled = StateMachine(), AlertManager(), Events(), False
+      d.personality = next(iter(sd.LONGITUDINAL_PERSONALITY_MAP))
+      d.mads = types.SimpleNamespace(enabled=not refused, refused=refused, soft_timer=0)
+      for e in events:
+        d.events.add(getattr(sd.EventName, e))
+      d.update_alerts(car.CarState.new_message(gearShifter=gear))
+      return d.AM.current_alert.alert_type
+
+    self.assertEqual(alert("park", "wrongGear", "doorOpen"), "")
+    self.assertEqual(alert("park", "wrongGear", refused=True), "")
+    self.assertEqual(alert("neutral", "wrongGear"), "")
+    self.assertEqual(alert("drive", "doorOpen"), "")
+    self.assertEqual(alert("drive", "commIssue", "doorOpen"), "commIssue/softDisable")
+    self.assertEqual(alert("park", "controlsMismatch", "wrongGear"), "controlsMismatch/immediateDisable")
+    self.assertEqual(alert("drive", "sensorDataInvalid", "wrongCarMode", refused=True), "sensorDataInvalid/noEntry")
 
   def test_dm_stub_valid_capnp_schema(self):
     from openpilot.cereal import log

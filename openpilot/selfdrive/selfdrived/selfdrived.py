@@ -49,6 +49,17 @@ MonitoringPolicy = log.DriverMonitoringState.MonitoringPolicy
 
 IGNORED_SAFETY_MODES = (SafetyModel.silent, SafetyModel.noOutput)
 
+# apex: conditions that don't fault MADS lateral. MadsController pauses for some of them, the rest only concern ACC
+MADS_IMMEDIATE_EXEMPT = {EventName.speedTooLow, EventName.cruiseDisabled, EventName.reverseGear}
+MADS_SOFT_EXEMPT = {EventName.speedTooLow, EventName.wrongGear, EventName.doorOpen, EventName.reverseGear}
+# Only real faults keep the LFA button from working, not the conditions that only ACC needs
+MADS_NO_ENTRY_EXEMPT = {
+  EventName.wrongCarMode, EventName.pedalPressed, EventName.buttonCancel, EventName.resumeBlocked,
+  EventName.wrongCruiseMode, EventName.belowEngageSpeed, EventName.parkBrake, EventName.doorOpen,
+  EventName.wrongGear, EventName.reverseGear, EventName.seatbeltNotLatched, EventName.espDisabled,
+}
+MADS_PARKED_QUIET = {EventName.wrongGear, EventName.doorOpen}
+
 
 class SelfdriveD:
   def __init__(self, CP=None):
@@ -566,14 +577,18 @@ class SelfdriveD:
       clear_event_types.add(ET.NO_ENTRY)
 
     pers = LONGITUDINAL_PERSONALITY_MAP[self.personality]
-    alert_types = set(self.state_machine.current_alert_types)
+    callback_args = [self.CP, CS, self.sm, self.is_metric,
+                     self.state_machine.soft_disable_timer if self.enabled else self.mads.soft_timer, pers]
+    parked = MADS_PARKED_QUIET if CS.gearShifter == car.CarState.GearShifter.park else set()  # apex: no alerts for being parked
+    alerts = self.events.create_alerts(self.state_machine.current_alert_types, callback_args, skip=parked)
+
+    # apex: what only pauses steering, or only matters to ACC, is no reason to alarm the driver in lateral-only
     if (self.mads.enabled or mads_was_enabled) and not self.enabled:  # apex: show alerts when MADS is active or just fault-disarmed
-      alert_types.update({ET.WARNING, ET.SOFT_DISABLE, ET.IMMEDIATE_DISABLE})
+      mads_types = {ET.WARNING, ET.SOFT_DISABLE, ET.IMMEDIATE_DISABLE} - set(self.state_machine.current_alert_types)
+      alerts += self.events.create_alerts(list(mads_types), callback_args, skip=MADS_IMMEDIATE_EXEMPT | MADS_SOFT_EXEMPT)
       clear_event_types.discard(ET.WARNING)
-    if self.mads.refused and not self.enabled:  # apex: LFA pressed and steering can't start, show why
-      alert_types.add(ET.NO_ENTRY)
-    alerts = self.events.create_alerts(list(alert_types), [self.CP, CS, self.sm, self.is_metric,
-                                                           self.state_machine.soft_disable_timer if self.enabled else self.mads.soft_timer, pers])
+    if self.mads.refused and not self.enabled and ET.NO_ENTRY not in self.state_machine.current_alert_types:  # apex: LFA pressed and can't steer, show why
+      alerts += self.events.create_alerts([ET.NO_ENTRY], callback_args, skip=MADS_NO_ENTRY_EXEMPT)
     self.AM.add_many(self.sm.frame, alerts)
     self.AM.process_alerts(self.sm.frame, clear_event_types)
 
@@ -612,29 +627,21 @@ class SelfdriveD:
     if not self.CP.passive and self.initialized:
       self.enabled, self.active = self.state_machine.update(self.events)
     # apex: update independent MADS lateral state (disengages & disarms on system faults;
-    # wrongGear/reverseGear/doorOpen silently pause in MadsController; soft faults align with StateMachine when ACC is on)
-    _MADS_IMMEDIATE_EXEMPT = {EventName.speedTooLow, EventName.cruiseDisabled, EventName.reverseGear}
-    _MADS_SOFT_EXEMPT = {EventName.speedTooLow, EventName.wrongGear, EventName.doorOpen, EventName.reverseGear}
+    # wrongGear/reverseGear/doorOpen silently pause it, Park turns it off; soft faults align with StateMachine when ACC is on)
     mads_was_enabled = self.mads.enabled
     mads_hard_blocked = any(
-      ET.IMMEDIATE_DISABLE in EVENTS.get(e, {}) and e not in _MADS_IMMEDIATE_EXEMPT
+      ET.IMMEDIATE_DISABLE in EVENTS.get(e, {}) and e not in MADS_IMMEDIATE_EXEMPT
       for e in self.events.names
     )
     has_soft_fault = any(
-      ET.SOFT_DISABLE in EVENTS.get(e, {}) and e not in _MADS_SOFT_EXEMPT
+      ET.SOFT_DISABLE in EVENTS.get(e, {}) and e not in MADS_SOFT_EXEMPT
       for e in self.events.names
     )
     # When ACC is enabled, let StateMachine's soft-disable timer govern both axes together so a transient soft fault
     # never leaves ACC on with steering silently off; in lateral-only MadsController gives the same 3 s grace.
     mads_soft_blocked = has_soft_fault and (not self.enabled or self.state_machine.state == State.disabled)
-    # Only real faults keep the LFA button from working, not the conditions that only ACC needs
-    _MADS_NO_ENTRY_EXEMPT = {
-      EventName.wrongCarMode, EventName.pedalPressed, EventName.buttonCancel, EventName.resumeBlocked,
-      EventName.wrongCruiseMode, EventName.belowEngageSpeed, EventName.parkBrake, EventName.doorOpen,
-      EventName.wrongGear, EventName.reverseGear, EventName.seatbeltNotLatched, EventName.espDisabled,
-    }
     mads_no_entry = any(
-      ET.NO_ENTRY in EVENTS.get(e, {}) and e not in _MADS_NO_ENTRY_EXEMPT
+      ET.NO_ENTRY in EVENTS.get(e, {}) and e not in MADS_NO_ENTRY_EXEMPT
       for e in self.events.names
     )
     self.mads.update(

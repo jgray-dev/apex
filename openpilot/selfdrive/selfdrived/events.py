@@ -75,12 +75,14 @@ class Events:
   def contains(self, event_type: str) -> bool:
     return any(event_type in EVENTS.get(e, {}) for e in self.events)
 
-  def create_alerts(self, event_types: list[str], callback_args=None):
+  def create_alerts(self, event_types: list[str], callback_args=None, skip=()):  # apex: skip, events to stay quiet about
     if callback_args is None:
       callback_args = []
 
     ret = []
     for e in self.events:
+      if e in skip:
+        continue
       types = EVENTS[e].keys()
       for et in event_types:
         if et in types:

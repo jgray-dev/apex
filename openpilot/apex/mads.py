@@ -2,18 +2,19 @@
 
 Allows independent lateral-only, longitudinal-only, or combined lateral + longitudinal
 control without requiring custom cereal capnp structs (zero on-device rebuilds):
-  - Cruise Main ON arms MADS lateral (unless user explicitly toggled LKAS/LFA button OFF).
-  - Pressing brake, Cancel, or turning cruise off disengages longitudinal ONLY; lateral
-    stays active and continues steering seamlessly.
-  - Pressing LKAS/LFA button toggles lateral independently while longitudinal stays active, while
-    driving manually, with Cruise Main off, or with a foot on the brake.
-  - Reverse/Park/Neutral, an open door or a driver-caused EPS cut-out silently pauses lateral and
-    resumes cleanly afterwards.
+  - The LKAS/LFA button is the only thing that turns steering on. It toggles, with ACC on or off, with
+    Cruise Main on or off, and with a foot on the brake. Cruise Main and engaging ACC never turn it on.
+  - Pressing brake or Cancel disengages longitudinal ONLY; lateral stays active and continues steering
+    seamlessly. Turning Cruise Main off turns off both (the panda drops its permission then too).
+  - Park turns lateral off, and the button does nothing there.
+  - Reverse/Neutral, an open door or a driver-caused EPS cut-out silently pauses lateral and resumes
+    cleanly afterwards.
   - A soft fault gets the same 3 s grace as ACC: it clears and steering carries on, or it doesn't and
     lateral disarms. After a hard fault (or an expired soft one) it takes a press to steer again.
 
 The panda holds its own permission (opendbc/safety/modes/hyundai*.h). Every way to arm here must latch there
-too, off the same CAN message, or the panda blocks LKAS11 and the EPS faults.
+too, off the same CAN message, or the panda blocks LKAS11 and the EPS faults. The panda also latches on Cruise
+Main and on engaging ACC: that only permits steering, it's decided here whether to steer.
 """
 from __future__ import annotations
 
@@ -52,15 +53,11 @@ class MadsController:
 
   def __init__(self, CP: car.CarParams):
     self.CP = CP
-    self.op_long = bool(getattr(CP, "openpilotLongitudinalControl", False))
     self.cfg = load_config()
 
     self.feature_enabled = bool(self.cfg.get("mads_enabled", True))
-    self.main_enables_lat = bool(self.cfg.get("mads_main_enables_lat", True))
 
     self.lat_armed = False         # User wants lateral steering
-    self.lat_user_off = False      # User explicitly toggled LKAS/Main OFF
-    self.fault_off = False         # A fault disarmed lateral: Main staying on must not re-arm it by itself
     self.refused = False           # LFA was pressed this frame and couldn't arm, say why
     self.soft_timer = 0            # Frames left of a soft fault's grace
     self.enabled = False           # MADS lateral enabled (armed & allowed)
@@ -75,7 +72,6 @@ class MadsController:
     """Call only from off-loop config/params thread, never on the 100 Hz hot path."""
     self.cfg = load_config()
     self.feature_enabled = bool(self.cfg.get("mads_enabled", True))
-    self.main_enables_lat = bool(self.cfg.get("mads_main_enables_lat", True))
 
   def update(self, CS: car.CarState, selfdrive_enabled: bool, selfdrive_active: bool,
              initialized: bool, hard_blocked: bool = False,
@@ -87,41 +83,29 @@ class MadsController:
     main_on = bool(CS.cruiseState.available)
     sd_enabled = bool(selfdrive_enabled)
     lfa_pressed = any(be.pressed and be.type == ButtonType.lkas for be in CS.buttonEvents)
-    main_pressed = any(be.pressed and be.type == ButtonType.mainCruise for be in CS.buttonEvents)
-    main_rising, main_falling = main_on and not self._prev_main, self._prev_main and not main_on
-    sd_rising, sd_falling = sd_enabled and not self._prev_sd_enabled, self._prev_sd_enabled and not sd_enabled
+    main_falling = self._prev_main and not main_on
+    sd_falling = self._prev_sd_enabled and not sd_enabled
     self._prev_main, self._prev_sd_enabled = main_on, sd_enabled
     self.refused = False
 
     if not self.feature_enabled or self.CP.passive or not initialized:
       self.refused = lfa_pressed and self.feature_enabled and not self.CP.passive
-      self.lat_user_off = False
-      self.fault_off = False
       return self._off(main_on, sd_enabled)
 
-    if main_falling or (main_rising and not self.op_long):
-      self.lat_user_off = False
-      self.fault_off = False
+    # Parked: off, without a word. Steering takes a press again after shifting out
+    if CS.gearShifter == GearShifter.park:
+      return self._off(main_on, sd_enabled)
+
     if main_falling:
       self.lat_armed = False
 
-    # with openpilot longitudinal there is no Main state on CAN, only its button
-    if lfa_pressed or (self.op_long and main_pressed):
+    if lfa_pressed:
       if self.lat_armed:
         self.lat_armed = False
-        self.lat_user_off = True
       elif no_entry or hard_blocked or soft_blocked:
         self.refused = True
       else:
-        self._arm()
-
-    if not self.lat_user_off and not no_entry:
-      # Stock SCC: Main on means steer, also if it was on before init or while a NO_ENTRY was present
-      if main_on and not self.op_long and self.main_enables_lat and not self.fault_off:
-        self._arm()
-      # Engaging ACC arms lateral too, unless the driver turned it off
-      elif sd_rising:
-        self._arm()
+        self.lat_armed = True
 
     # Soft faults: ACC's own timer runs while it's engaged, so don't start a second one when it runs out
     if soft_blocked and self.lat_armed:
@@ -134,8 +118,6 @@ class MadsController:
       soft_expired = False
 
     if hard_blocked or soft_expired or CS.steerFaultPermanent or not CS.canValid:
-      # only if it was steering: a fault during startup must not cost the whole drive its Main = steer
-      self.fault_off = self.fault_off or self.lat_armed
       return self._off(main_on, sd_enabled)
 
     if not self.lat_armed:
@@ -158,11 +140,6 @@ class MadsController:
     self.active = not self.paused
     self._publish(main_on, sd_enabled)
     return self.enabled, self.active, self.paused
-
-  def _arm(self) -> None:
-    self.lat_armed = True
-    self.lat_user_off = False
-    self.fault_off = False
 
   def _off(self, main_on: bool, long_enabled: bool) -> tuple[bool, bool, bool]:
     self.lat_armed = False

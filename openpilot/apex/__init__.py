@@ -11,7 +11,7 @@ import os
 from pathlib import Path
 from typing import Any
 
-APEX_VERSION = "1.0.2"
+APEX_VERSION = "1.0.3"
 
 # Core feature switches
 IGNORE_SEATBELT = True          # seatbelt unlatched never disengages or blocks
@@ -35,7 +35,6 @@ CONFIG_PATH = CONFIG_DIR / "config.json"
 
 DEFAULT_CONFIG: dict[str, Any] = {
   "mads_enabled": True,
-  "mads_main_enables_lat": True,
   "blinker_pause_lateral": True,
   "blinker_min_speed_mph": 60.0,
   "blinker_reengage_delay_s": 0.0,

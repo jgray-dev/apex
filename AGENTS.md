@@ -26,8 +26,11 @@ Read this before modifying code or shipping a release. Every item below comes fr
 2. **Panda + Python MADS state must never diverge.**
    - *Incident (first test drive of `1.0.0`):* Python armed steering on an LFA press that Panda never latched. Panda blocked every `LKAS11`, the EPS faulted, and the driver got "TAKE CONTROL".
    - *Rule:* every path that arms lateral in `openpilot/apex/mads.py` needs a matching latch in `opendbc_repo/opendbc/safety/modes/hyundai_common.h`, with a test on both sides (`test_hyundai_mads.py`, `test_apex.py`).
+   - The LFA button is the only thing that turns steering on (since `1.0.3`). Cruise Main and engaging ACC must not. The panda may permit more than Python asks for, never less.
+   - `/data/apex/config.json` keeps every old default, so changing `DEFAULT_CONFIG` does nothing on the device.
    - The LFA button is `0x391` bit 4. It is not on Panda's RX check list, so it is read in `rx_hook_copy` (`safety.h`), not in the normal RX hook.
    - `controlsd` must never write back to `/dev/shm/apex_mads` (that defeats the 0.5 s staleness check if `selfdrived` dies).
+   - *Incident (`1.0.0`–`1.0.2`):* steering armed itself in Park, and the lateral-only path showed every event's alert, so the screen went red with "Gear not D". A condition that only pauses steering must be exempt from the alert too, not just from disarming (`MADS_*_EXEMPT` in `selfdrived.py`).
 3. **After any change under `opendbc_repo/opendbc/safety/` (or `panda/board/`), rebuild the firmware with `scripts/apex-build-panda` and commit the result.** The device flashes the prebuilt binary, so a header change alone does nothing. `apex-verify` compares the source hash.
 4. **Never restart the comma or toggle Alpha Longitudinal with the ignition on.** The K5 latches a cruise fault until the car itself is restarted.
 

@@ -18,7 +18,7 @@ See [APEX.md](APEX.md) for the full feature map, architecture, configuration opt
 
 ### Key Features
 
-- **MADS (Independent Lateral & Longitudinal)** — Steer independently of longitudinal control, stay steering across brake/cancel/cruise-off while Cruise Main is on, and toggle lateral with the LKAS button. Includes custom prebuilt Panda H7 debug firmware (`panda_h7.bin.signed`) with `ALT_EXP_MADS` + Hyundai Openpilot Longitudinal enabled.
+- **MADS (Independent Lateral & Longitudinal)** — Steering and cruise are independent: the LKAS/LFA button alone turns steering on and off, and it stays on across brake and cancel. Cruise Main off or Park turns it off. Includes custom prebuilt Panda H7 debug firmware (`panda_h7.bin.signed`) with `ALT_EXP_MADS` + Hyundai Openpilot Longitudinal enabled.
 - **No Driver Monitoring / No Seatbelt or TC-ESC-Off Disengagement** — `dmonitoringmodeld` runs only in Driver View; seatbelt and `espDisabled` disengagements are bypassed (`espActive` preserved).
 - **Closed-Loop Brake Verification (`BrakeAssist` v3)** — Lag-aware (`0.30s`) bounded closed-loop braking boost calibrated for 2021 Kia K5, running alongside Openpilot 1.0's native longitudinal & Autospeed.
 - **Tuned Lateral Filter Stack** — `KnotFilter`, `LatSmoother`, `BumpDamper`, `SteeringMotionCredit`, `OverrideGate` + `LatHandback`, `EpsTorqueGovernor`, `10 → 0 mph` low-speed torque taper, `0.30s` soft engage ramp, and post-blinker `ModelSettle` hold (stays off until the model path is consistent). Live `latAccelFactor` learning preserved.
