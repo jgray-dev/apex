@@ -104,6 +104,32 @@ def _is_offroad() -> bool:
     return False
 
 
+def _is_parked() -> bool:
+  """Ignition on, but in Park and standing still. selfdrived says so every 50 ms, anything older than 0.5 s doesn't count."""
+  try:
+    from openpilot.apex.mads import read_mads_state
+    return read_mads_state().parked
+  except Exception:
+    return False
+
+
+def _safe_to_stop() -> bool:
+  """Openpilot may go down: the car is off, or in Park. Turning it off can't be required, that can take the comma down too."""
+  return _is_offroad() or _is_parked()
+
+
+NOT_PARKED = "Shift into Park first. The engine can stay on."
+
+
+def _version_key(name: str) -> tuple:
+  """main first, then versions newest first, then the rest by name."""
+  if name == "main":
+    return 0, (), name
+  if re.fullmatch(r"\d+(\.\d+)+", name):
+    return 1, tuple(-int(n) for n in name.split(".")), name
+  return 2, (), name
+
+
 def _same_origin(headers: dict[str, str]) -> bool:
   """Reject cross-origin browser requests (blocks CSRF / cross-site WebSocket hijacking)."""
   origin = headers.get("origin", "").strip()
@@ -152,8 +178,7 @@ def _list_branches() -> dict:
         meta[name] = (parts[1] if len(parts) > 1 else "", parts[2] if len(parts) > 2 else "")
 
   names = remote_names if remote_names else list(meta.keys())
-  # Sort with main first, then by known date descending
-  names = sorted(set(names), key=lambda n: (0 if n == "main" else 1, meta.get(n, ("", ""))[0]), reverse=False)
+  names = sorted(set(names), key=_version_key)
   branches = [
     {"name": n, "date": meta.get(n, ("", ""))[0], "subject": meta.get(n, ("", ""))[1]}
     for n in names
@@ -163,8 +188,8 @@ def _list_branches() -> dict:
 
 
 def _flash_branch(branch: str) -> tuple[int, dict]:
-  if not _is_offroad():
-    return 409, {"ok": False, "error": "Car is onroad; park and turn ignition off before flashing"}
+  if not _safe_to_stop():
+    return 409, {"ok": False, "error": NOT_PARKED}
   if not branch or not BRANCH_RE.fullmatch(branch) or ".." in branch or branch.startswith("-"):
     return 400, {"ok": False, "error": "Invalid branch name"}
   _run_git(["remote", "set-url", "origin", APEX_REPO_URL], timeout=5.0)
@@ -174,8 +199,8 @@ def _flash_branch(branch: str) -> tuple[int, dict]:
   rc_pre, pre_out = _run_git(["ls-tree", "--name-only", f"origin/{branch}", "prebuilt"], timeout=10.0)
   if rc_pre != 0 or "prebuilt" not in pre_out.splitlines():
     return 400, {"ok": False, "error": f"Branch '{branch}' is missing the prebuilt marker (refusing to trigger on-device compile)"}
-  if not _is_offroad():
-    return 409, {"ok": False, "error": "Car went onroad during the download; nothing was changed"}
+  if not _safe_to_stop():
+    return 409, {"ok": False, "error": "The car left Park during the download. Nothing was changed."}
   rc, out = _run_git(["checkout", "-f", "-B", branch, f"origin/{branch}"], timeout=120.0)
   if rc != 0:
     return 500, {"ok": False, "error": f"git checkout failed: {out}"}
@@ -183,14 +208,14 @@ def _flash_branch(branch: str) -> tuple[int, dict]:
   if rc != 0:
     return 500, {"ok": False, "error": f"git reset failed: {out}"}
   # Wipe safe_staging so updater never reverts on reboot
-  if not _is_offroad():
-    return 409, {"ok": False, "error": "Car went onroad during fetch; refusing to reboot"}
   try:
     if os.path.isdir("/data/safe_staging"):
       shutil.rmtree("/data/safe_staging", ignore_errors=True)
   except Exception:
     pass
-  subprocess.Popen(["bash", "-c", "sleep 2 && sudo reboot"])
+  if not _safe_to_stop():
+    return 409, {"ok": False, "error": f"{branch} is installed, but the car left Park. Reboot the device when you're parked."}
+  subprocess.Popen(["bash", "-c", "sync; sleep 2; sudo reboot"])
   return 200, {"ok": True, "message": f"Flashed {branch}; rebooting..."}
 
 
@@ -594,8 +619,8 @@ async def _handle_client(reader: asyncio.StreamReader, writer: asyncio.StreamWri
       if method == "GET":
         await _send_json(writer, load_config())
       elif method == "POST":
-        if not _is_offroad():
-          await _send_json(writer, {"ok": False, "error": "Car is onroad; change config while parked"}, 409)
+        if not _safe_to_stop():
+          await _send_json(writer, {"ok": False, "error": NOT_PARKED}, 409)
           return
         updates = json.loads(body.decode("utf-8") or "{}")
         if not isinstance(updates, dict):
@@ -616,8 +641,8 @@ async def _handle_client(reader: asyncio.StreamReader, writer: asyncio.StreamWri
           return {"selected": sel, "models": models_ui.list_small_models(), "error": models_ui.small_model_error()}
         await _send_json(writer, await loop.run_in_executor(_WORKER, _get_models))
       elif method == "POST":
-        if not _is_offroad():
-          await _send_json(writer, {"ok": False, "error": "Car is onroad; switch models while parked"}, 409)
+        if not _safe_to_stop():
+          await _send_json(writer, {"ok": False, "error": NOT_PARKED}, 409)
           return
         data = json.loads(body.decode("utf-8") or "{}")
         res = await loop.run_in_executor(_WORKER, models_ui.select_small_model, str(data.get("name", "")))
@@ -640,8 +665,8 @@ async def _handle_client(reader: asyncio.StreamReader, writer: asyncio.StreamWri
 
     if path.startswith("/api/device/") and method == "POST":
       action = path.removeprefix("/api/device/")
-      if action in ("reboot", "restart") and not _is_offroad():
-        await _send_json(writer, {"ok": False, "error": "Car is onroad; park and turn ignition off first"}, 409)
+      if action in ("reboot", "restart") and not _safe_to_stop():
+        await _send_json(writer, {"ok": False, "error": NOT_PARKED}, 409)
         return
       if action == "reboot":
         subprocess.Popen(["bash", "-c", "sleep 1 && sudo reboot"])

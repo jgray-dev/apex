@@ -11,7 +11,7 @@ import os
 from pathlib import Path
 from typing import Any
 
-APEX_VERSION = "1.0.5"
+APEX_VERSION = "1.0.6"
 
 # Core feature switches
 IGNORE_SEATBELT = True          # seatbelt unlatched never disengages or blocks

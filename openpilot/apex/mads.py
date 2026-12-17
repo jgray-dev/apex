@@ -45,6 +45,7 @@ class MadsSnapshot:
   long_active: bool = False      # Longitudinal enabled from selfdrived
   main_on: bool = False          # Cruise Main available / healthy
   blinker_paused: bool = False   # Reserved
+  parked: bool = False           # In Park and standing still: the Web UI may flash, restart or reboot
   ts: float = 0.0
 
 
@@ -63,10 +64,12 @@ class MadsController:
     self.enabled = False           # MADS lateral enabled (armed & allowed)
     self.active = False            # MADS lateral active (not silently paused)
     self.paused = False
+    self.parked = False
+    self._prev_cs = None
     self._prev_main = False
     self._prev_sd_enabled = False
     self._last_write_t = 0.0
-    self._last_written: tuple[bool, bool, bool, bool, bool] | None = None
+    self._last_written: tuple[bool, ...] | None = None
 
   def refresh_config(self) -> None:
     """Call only from off-loop config/params thread, never on the 100 Hz hot path."""
@@ -87,6 +90,9 @@ class MadsController:
     sd_falling = self._prev_sd_enabled and not sd_enabled
     self._prev_main, self._prev_sd_enabled = main_on, sd_enabled
     self.refused = False
+    # selfdrived repeats its last carState when card stops sending: that says nothing about the car anymore
+    self.parked = bool(CS is not self._prev_cs and CS.gearShifter == GearShifter.park and CS.standstill and CS.canValid and not sd_enabled)
+    self._prev_cs = CS
 
     if not self.feature_enabled or self.CP.passive or not initialized:
       self.refused = lfa_pressed and self.feature_enabled and not self.CP.passive
@@ -152,7 +158,7 @@ class MadsController:
 
   def _publish(self, main_on: bool, long_enabled: bool) -> None:
     now = time.monotonic()
-    key = (self.feature_enabled, self.enabled, self.active, self.paused, bool(main_on))
+    key = (self.feature_enabled, self.enabled, self.active, self.paused, bool(main_on), self.parked)
     if key == self._last_written and (now - self._last_write_t) < 0.05:
       return
     self._last_written = key
@@ -164,13 +170,14 @@ class MadsController:
       paused=self.paused,
       main_on=bool(main_on),
       long_active=bool(long_enabled),
+      parked=self.parked,
     )
 
 
 def write_mads_state(*, enabled: bool, active: bool, paused: bool,
                      main_on: bool, lat_active: bool | None = None,
                      long_active: bool = False, blinker_paused: bool = False,
-                     feature_enabled: bool = True) -> None:
+                     feature_enabled: bool = True, parked: bool = False) -> None:
   payload = {
     "feature_enabled": bool(feature_enabled),
     "enabled": bool(enabled),
@@ -180,6 +187,7 @@ def write_mads_state(*, enabled: bool, active: bool, paused: bool,
     "long_active": bool(long_active),
     "main_on": bool(main_on),
     "blinker_paused": bool(blinker_paused),
+    "parked": bool(parked),
     "ts": time.monotonic(),
   }
   try:
@@ -206,6 +214,7 @@ def read_mads_state(max_age: float = MADS_STALE_S) -> MadsSnapshot:
       long_active=bool(d.get("long_active", False)),
       main_on=bool(d.get("main_on", False)),
       blinker_paused=bool(d.get("blinker_paused", False)),
+      parked=bool(d.get("parked", False)),
       ts=ts,
     )
   except (OSError, ValueError, TypeError):

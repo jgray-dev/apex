@@ -33,14 +33,16 @@ Read this before modifying code or shipping a release. Every item below comes fr
    - *Incident (`1.0.0`–`1.0.2`):* steering armed itself in Park, and the lateral-only path showed every event's alert, so the screen went red with "Gear not D". A condition that only pauses steering must be exempt from the alert too, not just from disarming (`MADS_*_EXEMPT` in `selfdrived.py`).
    - *Incident (`1.0.0`–`1.0.3`):* the dash icon was lit by `CC.enabled or CC.latActive`, so ACC alone showed the green steering icon while nothing steered. Anything that tells the driver the car is steering must come from `CC.latActive` only (`TestDashIcon`).
 3. **After any change under `opendbc_repo/opendbc/safety/` (or `panda/board/`), rebuild the firmware with `scripts/apex-build-panda` and commit the result.** The device flashes the prebuilt binary, so a header change alone does nothing. `apex-verify` compares the source hash.
-4. **Never restart the comma or toggle Alpha Longitudinal with the ignition on.** The K5 latches a cruise fault until the car itself is restarted.
+4. **Never toggle Alpha Longitudinal with the ignition on, and avoid restarting the comma with it on while it's enabled.** The K5 can latch a cruise fault until the car itself is restarted. With it off (stock ACC), restarting in Park with the engine on caused no fault.
 
 ## Deployment & Web UI Rules
 
 1. **Git commands run from the Web UI must never prompt for credentials.**
    - Always set `GIT_TERMINAL_PROMPT=0` and `stdin=subprocess.DEVNULL` for `git fetch` / `git ls-remote` in `openpilot/apex/web/webserver.py`.
-2. **Guard dangerous actions with `IsOffroad == 1`.**
-   - `IsOnroad` does not exist in `params_keys.h` — always check `IsOffroad == "1"` and fail closed.
+2. **Guard dangerous actions (flash, reboot, restart, settings) with `_safe_to_stop()` in `webserver.py`: `IsOffroad == "1"`, or in Park and standing still.**
+   - *Incident (`1.0.0`–`1.0.5`):* only `IsOffroad` counted, so flashing needed the car off, and on the user's car that takes the comma down with it. The flash button could not be used at all.
+   - Park comes from `selfdrived` through `/dev/shm/apex_mads` and expires after 0.5 s. No answer means no.
+   - `IsOnroad` does not exist in `params_keys.h`.
 3. **On-device model picker is exclusively for on-device small models.**
    - Jetlink big models are selected from the user's phone, not the comma UI or Web UI.
 

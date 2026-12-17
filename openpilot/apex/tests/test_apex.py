@@ -363,6 +363,7 @@ class TestMadsController(unittest.TestCase):
         steerFaultPermanent=False,
         steerFaultTemporary=False,
         canValid=True,
+        standstill=False,
         gearShifter=gear,
         doorOpen=door,
         brakeHoldActive=False,
@@ -404,17 +405,19 @@ class TestMadsController(unittest.TestCase):
     Gear, Btn = car.CarState.GearShifter, car.CarState.ButtonEvent.Type
     mc = MadsController(types.SimpleNamespace(passive=False, openpilotLongitudinalControl=op_long))
     mc.feature_enabled = True
-    state = dict(main=main, long=False, eps_temp=False, gear="drive", door=False)
+    last = []
+    state = dict(main=main, long=False, eps_temp=False, gear="drive", door=False, still=False)
 
-    def step(press=None, n=1, initialized=True, hard=False, soft=False, no_entry=False, **changes):
+    def step(press=None, n=1, initialized=True, hard=False, soft=False, no_entry=False, repeat=False, **changes):
       state.update(changes)
       for i in range(n):
         btns = [types.SimpleNamespace(type=getattr(Btn, press), pressed=True)] if press and i == 0 else []
         cs = types.SimpleNamespace(
           cruiseState=types.SimpleNamespace(available=state["main"]), buttonEvents=btns,
-          steerFaultPermanent=False, steerFaultTemporary=state["eps_temp"], canValid=True, gearShifter=getattr(Gear, state["gear"]),
+          steerFaultPermanent=False, steerFaultTemporary=state["eps_temp"], canValid=True, gearShifter=getattr(Gear, state["gear"]), standstill=state["still"],
           doorOpen=state["door"], brakeHoldActive=False, parkingBrake=False)
-        out = mc.update(cs, state["long"], state["long"], initialized, hard_blocked=hard, soft_blocked=soft, no_entry=no_entry)
+        last[:] = last if repeat else [cs]
+        out = mc.update(last[0], state["long"], state["long"], initialized, hard_blocked=hard, soft_blocked=soft, no_entry=no_entry)
         if press and i == 0:
           step.refused = mc.refused
       return out[1]
@@ -462,6 +465,26 @@ class TestMadsController(unittest.TestCase):
     self.assertFalse(step(gear="park", n=10))             # off
     self.assertFalse(step(gear="drive", n=10))
     self.assertTrue(step("lkas"))
+
+  def test_parked_is_published_for_the_web_ui(self):
+    from openpilot.apex import mads
+    from openpilot.apex.web import webserver as ws
+    with tempfile.TemporaryDirectory() as td, mock.patch.object(mads, "MADS_SHM_PATH", Path(td) / "mads"), \
+         mock.patch.object(ws, "_is_offroad", return_value=False):
+      self.assertFalse(ws._safe_to_stop())                  # nothing running that could tell
+      step = self._mads()
+      for gear, still, acc, parked in (("drive", True, False, False), ("park", False, False, False), ("park", True, False, True),
+                                       ("park", True, True, False), ("neutral", True, False, False), ("park", True, False, True)):
+        step(gear=gear, still=still, long=acc)
+        self.assertEqual(ws._safe_to_stop(), parked, (gear, still, acc))
+      step(initialized=False)                               # still starting up
+      self.assertTrue(ws._safe_to_stop())
+      step(repeat=True)                                     # card died, this is the last it said
+      self.assertFalse(ws._safe_to_stop())
+      step()
+      self.assertTrue(ws._safe_to_stop())
+      with mock.patch.object(mads.time, "monotonic", return_value=time.monotonic() + 1.0):
+        self.assertFalse(ws._safe_to_stop())                # selfdrived stopped saying so
 
   def test_mads_refused_press_is_reported(self):
     step = self._mads(main=False)
@@ -590,6 +613,27 @@ class TestDeviceRegressions(unittest.TestCase):
       calls = git.call_count
       self.assertEqual(ws._version_info(), first)
       self.assertEqual(git.call_count, calls)
+
+  def test_flash_in_park_with_the_engine_on(self):
+    from openpilot.apex.web import webserver as ws
+    def git(args, timeout=0):
+      ran.append(args[0])
+      return 0, "prebuilt"
+    for parked, code, steps, reboots in (([True, True, True], 200, ["remote", "fetch", "ls-tree", "checkout", "reset"], 1),
+                                         ([False], 409, [], 0),
+                                         ([True, False], 409, ["remote", "fetch", "ls-tree"], 0),
+                                         ([True, True, False], 409, ["remote", "fetch", "ls-tree", "checkout", "reset"], 0)):
+      ran = []
+      with self.subTest(parked=parked), mock.patch.object(ws, "_is_offroad", return_value=False), mock.patch.object(ws, "_run_git", git), \
+           mock.patch.object(ws, "_is_parked", side_effect=parked), mock.patch.object(ws.subprocess, "Popen") as popen, \
+           mock.patch.object(ws.shutil, "rmtree"):
+        self.assertEqual(ws._flash_branch("1.0.6")[0], code)
+        self.assertEqual((ran, popen.call_count), (steps, reboots))
+
+  def test_branches_newest_version_first(self):
+    from openpilot.apex.web import webserver as ws
+    names = ["1.0.2", "dev", "1.0.10", "main", "1.1.0", "1.0.9"]
+    self.assertEqual(sorted(names, key=ws._version_key), ["main", "1.1.0", "1.0.10", "1.0.9", "1.0.2", "dev"])
 
   def test_rejected_small_model_goes_back_to_builtin(self):
     from openpilot.apex import models_ui
