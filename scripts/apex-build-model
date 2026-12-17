@@ -1,0 +1,41 @@
+#!/usr/bin/env bash
+# Build an older openpilot driving model for the on-device picker. Run on the comma, parked; takes a few minutes.
+#   scripts/apex-build-model <openpilot commit> "<name in the picker>"
+#   scripts/apex-build-model 83b81b83cdf76a577946a1567f4644e1a018443c "North Nevada V2"
+# Works for the 2025 models with a driving_vision.onnx and a driving_policy.onnx. The result is tied to this repo's
+# tinygrad: after a tinygrad update, build it again (modeld goes back to the built-in model if it no longer loads).
+set -euo pipefail
+[[ $# == 2 ]] || { sed -n '2,6p' "$0"; exit 1; }
+cd "$(dirname "$(readlink -f "$0")")/.."
+[[ -x /usr/local/venv/bin/python3 ]] && PATH=/usr/local/venv/bin:$PATH
+commit=$1 name=$2 out=${APEX_DATA_DIR:-/data/apex}/models
+[[ -f /AGNOS ]] || { echo "run this on the comma, it compiles for its GPU" >&2; exit 1; }
+[[ "$(cat /data/params/d/IsOffroad 2>/dev/null)" == 1 ]] || { echo "park and turn the car off first" >&2; exit 1; }
+[[ "$commit" =~ ^[0-9a-f]{40}$ && "$name" != */* ]] || { echo "need a full commit hash and a plain name" >&2; exit 1; }
+mkdir -p "$out"
+tmp=$(mktemp -d "$out/.build.XXXXXX"); trap 'rm -rf "$tmp"' EXIT
+
+python3 - "$commit" "$tmp" <<'PY'
+import hashlib, json, re, sys, urllib.request
+commit, tmp = sys.argv[1:]
+LFS = 'https://gitlab.com/commaai/openpilot-lfs.git/info/lfs/objects/batch'
+HDR = {'Content-Type': 'application/vnd.git-lfs+json', 'Accept': 'application/vnd.git-lfs+json', 'User-Agent': 'git-lfs/3'}
+get = lambda url, data=None, headers=HDR: urllib.request.urlopen(urllib.request.Request(url, data, headers), timeout=60).read()
+for f in ('driving_vision.onnx', 'driving_policy.onnx'):
+  pointer = get(f'https://raw.githubusercontent.com/commaai/openpilot/{commit}/selfdrive/modeld/models/{f}').decode()
+  oid, size = re.search(r'sha256:(\w{64})', pointer)[1], int(re.search(r'size (\d+)', pointer)[1])
+  body = json.dumps({'operation': 'download', 'transfers': ['basic'], 'objects': [{'oid': oid, 'size': size}]}).encode()
+  dl = json.loads(get(LFS, body))['objects'][0]['actions']['download']
+  data = get(dl['href'], headers={'User-Agent': 'git-lfs/3', **dl.get('header', {})})
+  if hashlib.sha256(data).hexdigest() != oid:
+    sys.exit(f'{f}: download is corrupt')
+  open(f'{tmp}/{f}', 'wb').write(data)
+  print(f'{f}: {size >> 20} MB, hash ok')
+PY
+
+# same flags as openpilot/selfdrive/modeld/SConscript
+env PYTHONPATH="$PWD/tinygrad_repo" DEV=QCOM IMAGE=1 FLOAT16=1 NOLOCALS=1 JIT_BATCH_SIZE=0 OPENPILOT_HACKS=1 \
+  python3 openpilot/apex/models/compile_split_model.py "$tmp/driving_vision.onnx" "$tmp/driving_policy.onnx" "$tmp/model.pkl"
+sync "$tmp/model.pkl"
+mv "$tmp/model.pkl" "$out/$name.pkl"
+echo "ready: pick \"$name\" under Developer > On-Device Small Model, or on the Web UI"

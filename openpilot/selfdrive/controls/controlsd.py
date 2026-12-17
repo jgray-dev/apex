@@ -5,7 +5,7 @@ from numbers import Number
 
 from openpilot import apex
 from openpilot.apex.lateral import BlinkerPauseLateral, KnotFilter, LatSmoother
-from openpilot.apex.mads import read_mads_state, write_mads_state
+from openpilot.apex.mads import read_mads_state
 from openpilot.cereal import log
 from opendbc.car.structs import car
 import openpilot.cereal.messaging as messaging
@@ -210,13 +210,16 @@ class Controls:
     return CC, lac_log
 
   def _model_lookahead_curv(self, model_v2, lat_delay, vego):
-    # apex: sample model plan one step past action horizon for KnotFilter & LatSmoother
+    # apex: where the next model action should be, for KnotFilter & LatSmoother. Take only the change from the plan:
+    # OP 1.0's model has a steering output of its own, and it sits a steady offset away from the plan. Predicting the
+    # plan's absolute curvature made KnotFilter treat that offset as noise and hold the command ~0.15 m/s^2 off the model
     try:
       yaws = model_v2.orientation.z
       yaw_rates = model_v2.orientationRate.z
       if len(yaws) < len(ModelConstants.T_IDXS) or len(yaw_rates) < 1:
         return None
-      c = float(get_curvature_from_plan(yaws, yaw_rates, ModelConstants.T_IDXS, vego, lat_delay + 2.5 * DT_MDL))
+      now, ahead = (get_curvature_from_plan(yaws, yaw_rates, ModelConstants.T_IDXS, vego, lat_delay + n * DT_MDL) for n in (1.5, 2.5))
+      c = float(model_v2.action.desiredCurvature + ahead - now)
       return c if math.isfinite(c) and abs(c) <= MAX_CURVATURE else None
     except Exception:
       return None

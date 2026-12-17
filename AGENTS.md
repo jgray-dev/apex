@@ -39,3 +39,11 @@ Read this before modifying code or shipping a release. Every item below comes fr
    - `IsOnroad` does not exist in `params_keys.h` — always check `IsOffroad == "1"` and fail closed.
 3. **On-device model picker is exclusively for on-device small models.**
    - Jetlink big models are selected from the user's phone, not the comma UI or Web UI.
+
+## Driving Model Rules
+
+1. **OP 1.0's model has its own steering output, and it does not match its plan.**
+   - *Incident (`1.0.0`–`1.0.1`):* the funnypilot KnotFilter predicted the next action from the plan's absolute curvature. The steady plan/action gap looked like noise to it, so it held the steering command ~0.15 m/s² off the model, at its limit 23% of the time.
+   - *Rule:* code ported from funnypilot may assume the action is computed from the plan. Compare command against `modelV2.action` on a real log before shipping any lateral change.
+2. **Older models go through `scripts/apex-build-model`, never a `.pkl` from another fork.** It wraps the original ONNX in 1.0's interface and compiles with our tinygrad. After a tinygrad update, rebuild everything in `/data/apex/models/`.
+   - Before offering a model: compare the compiled output with the original ONNX (onnxruntime), and its curvature with a logged drive. Do not add the 2025 `LAT_SMOOTH_SECONDS = 0.1` back, KnotFilter and LatSmoother already cover it.

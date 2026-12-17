@@ -122,6 +122,23 @@ class TestApexCorePrimitives(unittest.TestCase):
 
 
 class TestLateralFilters(unittest.TestCase):
+  def test_knot_filter_keeps_the_action_when_the_plan_disagrees(self):
+    """OP 1.0's steering output and its plan differ by a steady offset: the command must follow the steering output."""
+    try:
+      from openpilot.selfdrive.controls.controlsd import Controls
+      from openpilot.selfdrive.modeld.constants import ModelConstants
+    except ImportError as e:
+      self.skipTest(f"needs the comma: {e}")
+    v, action, plan = 30.0, 0.0010, 0.0013
+    model = types.SimpleNamespace(action=types.SimpleNamespace(desiredCurvature=action),
+                                  orientation=types.SimpleNamespace(z=[plan * v * t for t in ModelConstants.T_IDXS]),
+                                  orientationRate=types.SimpleNamespace(z=[plan * v] * len(ModelConstants.T_IDXS)))
+    kf = KnotFilter(enabled=True)
+    for _ in range(50):
+      out = kf.update(action, v)
+      kf.set_prediction(Controls._model_lookahead_curv(None, model, 0.3, v))
+    self.assertAlmostEqual(out, action, delta=0.01 / v**2)
+
   def test_knot_filter_zero_lag_and_contraction(self):
     kf = KnotFilter(enabled=True)
     self.assertEqual(kf.update(0.005, 20.0), 0.005)
