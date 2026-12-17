@@ -2,16 +2,19 @@
 
 Read this before modifying code or shipping a release. Every item below comes from a real bug that hit the device.
 
-## Pre-Ship Checklist (Mandatory Before Every Push to `main`)
+## Pre-Ship Checklist (Mandatory Before Every Push)
 
-1. **Import-check every modified module, not just `py_compile`.**
+1. **EVERYTHING is a new versioned branch (starting at `1.0.0`).**
+   - The Web UI "Flash Branch" button flashes branches from `origin`. Never overwrite a previously shipped version branch — every new release/fix gets a new semver branch (`1.0.0`, `1.0.1`, `1.1.0`, etc., incremented as applicable for software) pushed to `origin`, alongside `main`.
+   - This guarantees the user can always select any release in the Web UI or cleanly roll back to the previous version.
+2. **Import-check every modified module, not just `py_compile`.**
    - *Incident (`4b49418` → `2434b79`):* Added `apex.QUIET_ALERTS` in `openpilot/selfdrive/selfdrived/events.py` without `import openpilot.apex as apex`. `py_compile` passed (valid syntax), unit tests passed (didn't import `events.py`), and `manager.py` crashed on import at boot (`NameError`), leaving the comma 3X stuck on the boot logo with `:8888` unreachable.
    - *Rule:* Never rely on `py_compile` alone. Before pushing, actually import `openpilot.system.manager.manager`, `openpilot.selfdrive.selfdrived.events`, and every modified Python module (using the repo's `uv`/venv Python), or run a linter (`ruff`/`pyflakes`) that catches undefined names (`F821`).
-2. **Run `./scripts/apex-verify`** and confirm 0 failures and `prebuilt` intact.
-3. **Never break zero-compile (`prebuilt`).**
+3. **Run `./scripts/apex-verify`** and confirm 0 failures and `prebuilt` intact.
+4. **Never break zero-compile (`prebuilt`).**
    - Do not edit `cereal/*.capnp`, `common/params_keys.h`, or C++ files that require on-device SCons builds.
    - Keep `prebuilt` present in the repo root.
-4. **Verify Raylib API names against the pinned wheel.**
+5. **Verify Raylib API names against the pinned wheel.**
    - *Incident:* `rl.draw_triangle` does not exist in `raylib_nb` (only `draw_triangle_fan` / `draw_triangle_strip`). Mocking it in tests hid the bug until an audit checked the real wheel.
 
 ## Hardware & Panda Rules (User's Comma 3X / 2021 Kia K5)
