@@ -31,6 +31,7 @@ Read this before modifying code or shipping a release. Every item below comes fr
    - The LFA button is `0x391` bit 4. It is not on Panda's RX check list, so it is read in `rx_hook_copy` (`safety.h`), not in the normal RX hook.
    - `controlsd` must never write back to `/dev/shm/apex_mads` (that defeats the 0.5 s staleness check if `selfdrived` dies).
    - *Incident (`1.0.0`–`1.0.2`):* steering armed itself in Park, and the lateral-only path showed every event's alert, so the screen went red with "Gear not D". A condition that only pauses steering must be exempt from the alert too, not just from disarming (`MADS_*_EXEMPT` in `selfdrived.py`).
+   - *Incident (`1.0.0`–`1.0.3`):* the dash icon was lit by `CC.enabled or CC.latActive`, so ACC alone showed the green steering icon while nothing steered. Anything that tells the driver the car is steering must come from `CC.latActive` only (`TestDashIcon`).
 3. **After any change under `opendbc_repo/opendbc/safety/` (or `panda/board/`), rebuild the firmware with `scripts/apex-build-panda` and commit the result.** The device flashes the prebuilt binary, so a header change alone does nothing. `apex-verify` compares the source hash.
 4. **Never restart the comma or toggle Alpha Longitudinal with the ignition on.** The K5 latches a cruise fault until the car itself is restarted.
 
@@ -42,6 +43,11 @@ Read this before modifying code or shipping a release. Every item below comes fr
    - `IsOnroad` does not exist in `params_keys.h` — always check `IsOffroad == "1"` and fail closed.
 3. **On-device model picker is exclusively for on-device small models.**
    - Jetlink big models are selected from the user's phone, not the comma UI or Web UI.
+
+## Lane Change Rules
+
+1. **Automatic lane changes (`openpilot/apex/lane_change.py`) need the car's blind spot sensors and a blinker that came on while steering.** Keep both conditions: without sensors the blind spot always reads clear, and a blinker that was already on is no request.
+2. **`blinker_min_speed_mph` (60) decides what the blinker means:** below it steering pauses for a turn, above it the car changes lanes. Lowering it makes a signal for a turn start a lane change at those speeds.
 
 ## Driving Model Rules
 

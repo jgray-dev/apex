@@ -50,15 +50,15 @@ class BlinkerPauseLateral:
     self.release_reason = ""
     self.model_settle.reset()
 
-  def update(self, CS: car.CarState, **model_state) -> bool:
-    """Returns True while lateral should stay paused."""
+  def update(self, CS: car.CarState, lane_changing: bool = False, **model_state) -> bool:
+    """Returns True while lateral should stay paused. A lane change that slows below the threshold is finished first."""
     if not self.enabled:
       self.reset()
       return False
 
     one_blinker = bool(CS.leftBlinker) != bool(CS.rightBlinker)
     paused_condition = one_blinker and CS.vEgo < self.min_speed_ms
-    if paused_condition:
+    if paused_condition and (self._blinker_was_on or not lane_changing):
       self._blinker_was_on = True
       self.release_reason = ""
     if not self._blinker_was_on:

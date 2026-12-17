@@ -128,8 +128,8 @@ class CarController(CarControllerBase):
   def create_can_msgs(self, apply_steer_req, apply_torque, torque_fault, set_speed_in_units, accel, stopping, hud_control, actuators, CS, CC):
     can_sends = []
 
-    # HUD messages (apex: show active steering on dash during MADS lateral-only too)
-    lat_hud = CC.enabled or CC.latActive
+    # HUD messages (apex: green means openpilot is steering right now, ACC being on says nothing about that)
+    lat_hud = CC.latActive
     sys_warning, sys_state, left_lane_warning, right_lane_warning = process_hud_alert(lat_hud, self.car_fingerprint,
                                                                                       hud_control)
 
@@ -162,7 +162,7 @@ class CarController(CarControllerBase):
 
     # 20 Hz LFA MFA message
     if self.frame % 5 == 0 and self.CP.flags & HyundaiFlags.SEND_LFA.value:
-      can_sends.append(hyundaican.create_lfahda_mfc(self.packer, CC.enabled or CC.latActive))
+      can_sends.append(hyundaican.create_lfahda_mfc(self.packer, CC.latActive, hud_control.lanesVisible))
 
     # 5 Hz ACC options
     if self.frame % 20 == 0 and self.CP.openpilotLongitudinalControl:

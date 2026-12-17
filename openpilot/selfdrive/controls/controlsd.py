@@ -57,8 +57,7 @@ class Controls:
     self.blinker_pause = BlinkerPauseLateral()
     self.apex_ramp = apex.TorqueRamp(DT_CTRL, ramp_s=apex.SOFT_ENGAGE_RAMP_S)
     self.apex_brake = apex.BrakeAssist(DT_CTRL)
-    self._mads_publish_t = 0.0
-    self._mads_last_tuple = None
+    self.lat_armed = False  # steering is turned on, though it may be paused right now
 
     self.pose_calibrator = PoseCalibrator()
     self.calibrated_pose: Pose | None = None
@@ -121,11 +120,13 @@ class Controls:
       lat_base = bool(mads is not None and mads.ts > 0.0 and mads.active) and sd_alive and model_ok
     else:
       lat_base = bool(self.sm['selfdriveState'].active) and sd_alive and model_ok
+    self.lat_armed = lat_base or bool(mads is not None and mads.enabled)
     lat_wanted = lat_base and not CS.steerFaultTemporary and not CS.steerFaultPermanent and \
                  (not standstill or self.CP.steerAtStandstill)
     now_mono = time.monotonic()
     blinker_paused = self.blinker_pause.update(
       CS,
+      lane_changing=model_v2.meta.laneChangeState == LaneChangeState.laneChangeStarting,
       model=model_v2,
       now=now_mono,
       received=self.sm.recv_time['modelV2'],
@@ -241,7 +242,7 @@ class Controls:
     hudControl = CC.hudControl
     hudControl.setSpeed = float(CS.vCruiseCluster * CV.KPH_TO_MS)
     hudControl.speedVisible = CC.enabled
-    hudControl.lanesVisible = CC.enabled or CC.latActive  # apex: MADS lateral-only dash indicator
+    hudControl.lanesVisible = self.lat_armed  # apex: never from CC.enabled, ACC alone must not look like steering
     hudControl.leadVisible = self.sm['longitudinalPlan'].hasLead
     hudControl.leadDistanceBars = self.sm['selfdriveState'].personality.raw + 1
     hudControl.visualAlert = self.sm['selfdriveState'].alertHudVisual

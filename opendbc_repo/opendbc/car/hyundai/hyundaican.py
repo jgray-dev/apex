@@ -118,9 +118,9 @@ def create_clu11(packer, frame, clu11, button, CP):
   return packer.make_can_msg("CLU11", bus, values)
 
 
-def create_lfahda_mfc(packer, enabled):
+def create_lfahda_mfc(packer, steering, armed):
   values = {
-    "LFA_Icon_State": 2 if enabled else 0,
+    "LFA_Icon_State": 2 if steering else 1 if armed else 0,  # apex: green steering, white on but paused, none off
   }
   return packer.make_can_msg("LFAHDA_MFC", 0, values)
 

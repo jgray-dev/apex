@@ -9,7 +9,7 @@ if [[ -z "$PY" ]]; then
   if [[ -x /usr/local/venv/bin/python3 ]]; then
     PY=/usr/local/venv/bin/python3
   elif command -v uv >/dev/null 2>&1; then
-    exec uv run --no-project --python 3.12 --with numpy --with pycapnp==2.1.0 --with cffi --with crcmod --with tqdm --with pycryptodome --with ruff env PYTHON=python3 bash "$0" "$@"
+    exec uv run --no-project --python 3.12 --with numpy --with pycapnp==2.1.0 --with cffi --with crcmod --with tqdm --with pycryptodome --with setproctitle --with zstandard --with ruff env PYTHON=python3 bash "$0" "$@"
   else
     PY=/usr/bin/python3
   fi
@@ -37,6 +37,9 @@ hooks=(
   "openpilot/selfdrive/controls/controlsd.py:apex_brake"
   "openpilot/selfdrive/controls/controlsd.py:blinker_pause"
   "openpilot/selfdrive/controls/controlsd.py:knot_filter"
+  "openpilot/selfdrive/controls/lib/desire_helper.py:AutoLaneChange"
+  "openpilot/selfdrive/modeld/modeld.py:has_blindspot_monitor"
+  "opendbc_repo/opendbc/car/hyundai/carcontroller.py:lat_hud = CC.latActive"
   "openpilot/selfdrive/controls/lib/latcontrol_torque.py:_eps_governor"
   "openpilot/selfdrive/controls/lib/longitudinal_mpc_lib/long_mpc.py:ENFORCE_FOLLOW"
   "openpilot/selfdrive/controls/lib/longitudinal_planner.py:_apex_sla"
@@ -83,6 +86,7 @@ echo "==> Byte-compiling all Apex & modified Python modules"
   openpilot/selfdrive/controls/controlsd.py \
   openpilot/selfdrive/controls/plannerd.py \
   openpilot/selfdrive/controls/lib/latcontrol_torque.py \
+  openpilot/selfdrive/controls/lib/desire_helper.py \
   openpilot/selfdrive/controls/lib/longitudinal_mpc_lib/long_mpc.py \
   openpilot/selfdrive/controls/lib/longitudinal_planner.py \
   openpilot/selfdrive/modeld/modeld.py \
@@ -95,6 +99,7 @@ echo "==> Byte-compiling all Apex & modified Python modules"
   opendbc_repo/opendbc/car/hyundai/values.py \
   opendbc_repo/opendbc/car/hyundai/carcontroller.py \
   opendbc_repo/opendbc/car/hyundai/carstate.py \
+  opendbc_repo/opendbc/car/hyundai/hyundaican.py \
   openpilot/system/loggerd/uploader.py \
   openpilot/selfdrive/pandad/pandad.py
 
@@ -113,7 +118,7 @@ import importlib
 for m in ("system.manager.manager", "system.manager.process_config", "selfdrive.selfdrived.events", "selfdrive.selfdrived.selfdrived",
           "selfdrive.controls.controlsd", "selfdrive.controls.plannerd", "selfdrive.car.card", "selfdrive.modeld.modeld",
           "selfdrive.pandad.pandad", "selfdrive.monitoring.dmonitoringd", "selfdrive.ui.ui", "system.loggerd.deleter",
-          "system.loggerd.uploader", "system.hardware.hardwared", "apex.mads", "apex.dm_stub", "apex.models_ui", "apex.hud",
+          "system.loggerd.uploader", "system.hardware.hardwared", "apex.mads", "apex.lane_change", "apex.dm_stub", "apex.models_ui", "apex.hud",
           "apex.web.webserver", "apex.sla.mapd_manager", "apex.sla.auto_updater", "apex.jetlink.adapter", "apex.jetlink.upgrade"):
   importlib.import_module("openpilot." + m)
 print("    all imports ok")

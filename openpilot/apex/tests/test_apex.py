@@ -227,6 +227,118 @@ class TestModelSettleAndBlinkerPause(unittest.TestCase):
     self.assertEqual(bp.release_reason, "model")
 
 
+class TestAutoLaneChange(unittest.TestCase):
+  FRAMES = 10  # 0.5 s of model frames
+
+  def _dh(self, auto=True):
+    from openpilot.cereal import log
+    from openpilot.selfdrive.controls.lib.desire_helper import DesireHelper
+    dh = DesireHelper(auto_lane_change=auto)
+    names = {v: k for k, v in log.LaneChangeState.schema.enumerants.items()}
+    st = dict(left=False, right=False, bsl=False, bsr=False, brake=False, pressed=False, torque=0.0, v=30.0, lat=True, prob=1.0)
+
+    def step(n=1, **kw):
+      st.update(kw)
+      for _ in range(n):
+        dh.update(types.SimpleNamespace(vEgo=st["v"], leftBlinker=st["left"], rightBlinker=st["right"], leftBlindspot=st["bsl"],
+                                        rightBlindspot=st["bsr"], brakePressed=st["brake"], steeringPressed=st["pressed"],
+                                        steeringTorque=st["torque"]), st["lat"], st["prob"])
+      return {int(log.Desire.none): "", int(log.Desire.laneChangeLeft): "left", int(log.Desire.laneChangeRight): "right"}[int(dh.desire)]
+    step.state = lambda: names[int(dh.lane_change_state)]
+    return step
+
+  def test_starts_half_a_second_after_the_blinker(self):
+    for side in ("left", "right"):
+      step = self._dh()
+      step(n=20)
+      self.assertEqual(step(n=self.FRAMES, **{side: True}), "")
+      self.assertEqual(step(), side)
+      step = self._dh()
+      step(n=self.FRAMES - 2, **{side: True})
+      self.assertEqual(step(n=40, **{side: False}), "")       # a tap shorter than that does nothing
+
+  def test_waits_for_the_blind_spot(self):
+    step = self._dh()
+    self.assertEqual(step(left=True, bsl=True, n=200), "")
+    self.assertEqual(step(bsl=False, n=19), "")               # clear for 1 s first
+    self.assertEqual(step(bsl=True), "")
+    self.assertEqual(step(bsl=False, n=19), "")
+    self.assertEqual(step(), "left")
+    step = self._dh()
+    self.assertEqual(step(left=True, bsr=True, n=11), "left")  # a car on the other side doesn't matter
+
+  def test_one_change_per_blinker(self):
+    step = self._dh()
+    self.assertEqual(step(left=True, n=11), "left")
+    self.assertEqual(step(prob=0.0, n=200), "")               # done, blinker still on
+    self.assertEqual(step.state(), "preLaneChange")
+    self.assertEqual(step(prob=1.0, pressed=True, torque=1.0), "left")  # a nudge asks for another
+    step(prob=0.0, pressed=False, torque=0.0, n=20)
+    step(left=False, n=2)
+    self.assertEqual(step(prob=1.0, left=True, n=11), "left")  # so does the blinker, again
+
+  def test_needs_a_request_while_steering(self):
+    step = self._dh()
+    step(left=True, lat=False, n=20)
+    self.assertEqual(step(lat=True, n=200), "")               # steering turned on with the blinker already on
+    step = self._dh()
+    self.assertEqual(step(left=True, lat=False, n=200), "")   # ACC only
+    step = self._dh()
+    step(left=True, brake=True, n=5)
+    self.assertEqual(step(brake=False, n=200), "")
+    step = self._dh()
+    self.assertEqual(step(left=True, pressed=True, torque=-1.0, n=200), "")  # the driver steers the other way
+    self.assertEqual(step(left=True, v=8.0, pressed=False, n=200), "")       # below 20 mph
+
+  def test_without_sensors_it_takes_a_nudge(self):
+    from opendbc.car.hyundai.values import HyundaiFlags
+    from openpilot.apex.lane_change import has_blindspot_monitor
+    self.assertTrue(has_blindspot_monitor(types.SimpleNamespace(brand="hyundai", flags=int(HyundaiFlags.HAS_BSM))))
+    self.assertFalse(has_blindspot_monitor(types.SimpleNamespace(brand="hyundai", flags=0)))
+    step = self._dh(auto=False)
+    self.assertEqual(step(left=True, n=200), "")
+    self.assertEqual(step(pressed=True, torque=1.0), "left")
+
+  def test_slowing_down_does_not_drop_steering_halfway(self):
+    from openpilot.apex.lateral.blinker_pause import BlinkerPauseLateral
+    bp = BlinkerPauseLateral()
+    bp.refresh_config = lambda force=False: None
+    bp.enabled, bp.min_speed_ms = True, 27.0
+    cs = types.SimpleNamespace(leftBlinker=True, rightBlinker=False, vEgo=28.0)
+    self.assertFalse(bp.update(cs, lane_changing=True, now=1.0))
+    cs.vEgo = 26.0
+    self.assertFalse(bp.update(cs, lane_changing=True, now=1.1))
+    self.assertTrue(bp.update(cs, lane_changing=False, now=1.2))   # finished
+    self.assertTrue(bp.update(cs, lane_changing=True, now=1.3))    # once paused it stays paused
+
+
+class TestDashIcon(unittest.TestCase):
+  def test_green_only_while_steering(self):
+    """ACC alone showed the green steering icon (1.0.0-1.0.3): the driver thought the car was steering."""
+    from opendbc.can import CANParser
+    from opendbc.car import Bus, structs
+    from opendbc.car.hyundai.carcontroller import CarController
+    from opendbc.car.hyundai.values import CAR, DBC, HyundaiFlags
+    CP = structs.CarParams.new_message(brand="hyundai", carFingerprint=str(CAR.KIA_K5_2021), flags=int(HyundaiFlags.SEND_LFA | HyundaiFlags.CHECKSUM_CRC8))
+    dbc = DBC[CAR.KIA_K5_2021]
+    lkas = dict.fromkeys(("CF_Lkas_LdwsActivemode", "CF_Lkas_LdwsSysState", "CF_Lkas_SysWarning", "CF_Lkas_LdwsLHWarning", "CF_Lkas_LdwsRHWarning",
+                          "CF_Lkas_HbaLamp", "CF_Lkas_FcwBasReq", "CF_Lkas_HbaSysState", "CF_Lkas_FcwOpt", "CF_Lkas_HbaOpt", "CF_Lkas_FcwSysState",
+                          "CF_Lkas_FcwCollisionWarning", "CF_Lkas_FusionState", "CF_Lkas_FcwOpt_USM", "CF_Lkas_LdwsOpt_USM"), 0)
+    #       ACC    steering armed  -> car icon (2 green), steering state (3 on), wheel (2 green, 1 white, 0 none)
+    for acc, steering, armed, want in ((False, False, False, (1, 4, 0)), (True, False, False, (1, 4, 0)), (True, False, True, (1, 4, 1)),
+                                       (False, True, True, (2, 3, 2)), (True, True, True, (2, 3, 2))):
+      with self.subTest(acc=acc, steering=steering, armed=armed):
+        CC = structs.CarControl.new_message(enabled=acc, latActive=steering)
+        CC.hudControl.leftLaneVisible = CC.hudControl.rightLaneVisible = True
+        CC.hudControl.lanesVisible = armed
+        CS = types.SimpleNamespace(out=types.SimpleNamespace(steeringTorque=0.0, steeringAngleDeg=0.0, brakePressed=False), is_metric=False, lkas11=lkas, clu11={})
+        _, msgs = CarController(dbc, CP).update(CC.as_reader(), CS, 0)
+        cp = CANParser(dbc[Bus.pt], [("LKAS11", 0), ("LFAHDA_MFC", 0)], 0)
+        cp.update([(1, msgs)])
+        self.assertEqual((cp.vl["LKAS11"]["CF_Lkas_FcwOpt_USM"], cp.vl["LKAS11"]["CF_Lkas_LdwsSysState"], cp.vl["LFAHDA_MFC"]["LFA_Icon_State"]), want)
+        self.assertEqual(cp.vl["LKAS11"]["CF_Lkas_ActToi"], int(steering))
+
+
 class TestMadsController(unittest.TestCase):
   def test_mads_independent_axes_and_lkas_toggle(self):
     from opendbc.car.structs import car
