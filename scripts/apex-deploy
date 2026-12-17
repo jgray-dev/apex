@@ -9,11 +9,11 @@
 #   verify     live checks on device (AGNOS, commit, manager, jetlinkd, Web UI :8888, USB)
 #   rollback   restore previous tree + params + previous AGNOS slot
 #
-# Env: DEVICE=comma@192.168.86.52
+# Env: DEVICE=comma@192.168.86.62
 set -euo pipefail
 SELF="$(cd "$(dirname "$0")" && pwd)/$(basename "$0")"
 cd "$(git rev-parse --show-toplevel)"
-DEVICE="${DEVICE:-comma@192.168.86.52}"
+DEVICE="${DEVICE:-comma@192.168.86.62}"
 DATA="${DATA:-/data}"
 STAGE=$DATA/apex_new
 LIVE=$DATA/openpilot

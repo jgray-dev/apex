@@ -424,7 +424,7 @@ async function loadOverview(){
   try{
     const m = await api("/api/models");
     const cur = m.selected || "Scarab (OP 1.0 built-in)";
-    $("#mLabel").textContent = cur;
+    $("#mLabel").textContent = m.error ? `${cur}. Last pick failed: ${m.error}` : cur;
     $("#mSel").innerHTML = (m.models || [{name: cur}]).map(
       x => `<option value="${x.name}" ${x.name===cur?"selected":""}>${x.name}</option>`
     ).join("");

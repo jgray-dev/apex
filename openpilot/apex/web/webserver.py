@@ -56,18 +56,26 @@ def _run_git(args: list[str], timeout: float = 30.0) -> tuple[int, str]:
     return 1, str(e)
 
 
+_version_cache: dict | None = None
+
+
 def _version_info() -> dict:
+  # git status walks the whole tree, most of a core for a second: once per start is plenty while driving
+  global _version_cache
+  if _version_cache is not None and not _is_offroad():
+    return _version_cache
   _, branch = _run_git(["rev-parse", "--abbrev-ref", "HEAD"], timeout=5.0)
   _, sha = _run_git(["rev-parse", "--short", "HEAD"], timeout=5.0)
   _, dirty = _run_git(["status", "--porcelain"], timeout=5.0)
   ver = f"Apex {APEX_VERSION}"
-  return {
+  _version_cache = {
     "version": ver,
     "expected": ver,
     "branch": branch or "main",
     "commit": sha or "unknown",
     "dirty": bool(dirty),
   }
+  return _version_cache
 
 
 def _storage_info() -> dict:
@@ -160,16 +168,20 @@ def _flash_branch(branch: str) -> tuple[int, dict]:
   if not branch or not BRANCH_RE.fullmatch(branch) or ".." in branch or branch.startswith("-"):
     return 400, {"ok": False, "error": "Invalid branch name"}
   _run_git(["remote", "set-url", "origin", APEX_REPO_URL], timeout=5.0)
-  rc, out = _run_git(["fetch", "--depth=1", "origin", branch], timeout=60.0)
+  rc, out = _run_git(["fetch", "--depth=1", "origin", f"+refs/heads/{branch}:refs/remotes/origin/{branch}"], timeout=600.0)
   if rc != 0:
     return 500, {"ok": False, "error": f"git fetch failed: {out}"}
   rc_pre, pre_out = _run_git(["ls-tree", "--name-only", f"origin/{branch}", "prebuilt"], timeout=10.0)
   if rc_pre != 0 or "prebuilt" not in pre_out.splitlines():
     return 400, {"ok": False, "error": f"Branch '{branch}' is missing the prebuilt marker (refusing to trigger on-device compile)"}
-  rc, out = _run_git(["checkout", "-B", branch, f"origin/{branch}"], timeout=30.0)
+  if not _is_offroad():
+    return 409, {"ok": False, "error": "Car went onroad during the download; nothing was changed"}
+  rc, out = _run_git(["checkout", "-f", "-B", branch, f"origin/{branch}"], timeout=120.0)
   if rc != 0:
     return 500, {"ok": False, "error": f"git checkout failed: {out}"}
-  _run_git(["reset", "--hard", f"origin/{branch}"], timeout=30.0)
+  rc, out = _run_git(["reset", "--hard", f"origin/{branch}"], timeout=120.0)
+  if rc != 0:
+    return 500, {"ok": False, "error": f"git reset failed: {out}"}
   # Wipe safe_staging so updater never reverts on reboot
   if not _is_offroad():
     return 409, {"ok": False, "error": "Car went onroad during fetch; refusing to reboot"}
@@ -601,7 +613,7 @@ async def _handle_client(reader: asyncio.StreamReader, writer: asyncio.StreamWri
       if method == "GET":
         def _get_models():
           sel = models_ui.selected_small_model()
-          return {"selected": sel, "models": models_ui.list_small_models()}
+          return {"selected": sel, "models": models_ui.list_small_models(), "error": models_ui.small_model_error()}
         await _send_json(writer, await loop.run_in_executor(_WORKER, _get_models))
       elif method == "POST":
         if not _is_offroad():
@@ -635,7 +647,7 @@ async def _handle_client(reader: asyncio.StreamReader, writer: asyncio.StreamWri
         subprocess.Popen(["bash", "-c", "sleep 1 && sudo reboot"])
         await _send_json(writer, {"ok": True, "message": "Rebooting device..."})
       elif action == "restart":
-        subprocess.Popen(["bash", "-c", "sleep 1 && (tmux kill-server 2>/dev/null || pkill -f manager.py)"])
+        subprocess.Popen(["bash", "-c", "sleep 1 && sudo systemctl restart comma"])  # killing tmux alone starts nothing again
         await _send_json(writer, {"ok": True, "message": "Restarting Apex..."})
       elif action == "maps":
         CONFIG_DIR.mkdir(parents=True, exist_ok=True)

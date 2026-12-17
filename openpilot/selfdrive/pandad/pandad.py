@@ -4,7 +4,7 @@ import os
 import signal
 import subprocess
 
-from panda import Panda, PandaDFU
+from panda import Panda
 from openpilot.common.basedir import BASEDIR
 from openpilot.common.params import Params
 from openpilot.common.hardware import HARDWARE
@@ -33,7 +33,7 @@ def panda_ready() -> bool:
 
 
 def flash_panda() -> None:
-  """Reflash app over SPI (new or legacy tres bootstub), falling back to DFU recovery."""
+  """Reflash app over SPI (new or legacy tres bootstub)."""
   import time
   from panda.python.legacy_spi import migrate_legacy_tres_firmware
   from panda.python.constants import FW_PATH
@@ -60,17 +60,11 @@ def flash_panda() -> None:
         return
       time.sleep(0.2)
   except Exception:
-    cloudlog.exception("pandad.direct_flash_failed_falling_back_to_dfu")
+    cloudlog.exception("pandad.direct_flash_failed")
 
-  HARDWARE.recover_internal_panda()
-  assert Panda.wait_for_dfu(None, timeout=5), "panda didn't enter DFU"
-  with PandaDFU(None) as dfu:
-    dfu.recover()
-
-  assert Panda.wait_for_panda(None, timeout=5), "panda didn't boot into bootstub"
-  with Panda(cli=False) as p:
-    p.flash()
-  cloudlog.warning("done flashing panda")
+  # apex: no DFU recovery here. The ST ROM never answers on this comma's internal panda (AGENTS.md), so it only pulls
+  # BOOT0 and leaves the panda in limbo. main() resets the panda and tries again
+  raise RuntimeError("panda not flashed, neither bootstub protocol worked")
 
 
 def main() -> None:

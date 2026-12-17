@@ -99,6 +99,15 @@ static bool safety_redundancy_check(bool same) {
   return same;
 }
 
+// apex: drop the MADS steering permission. Main being on is forgotten too, so stock-SCC lateral is granted again
+// once every RX check is healthy: selfdrived owns the "press again after a fault" rule, and a one-off dropout that only
+// the panda saw must not leave it silently blocking every LKAS11 (which makes the EPS fault)
+static void mads_lateral_fault(void) {
+  safety.lat_allowed = false;
+  safety.mads_latch = false;
+  safety.hyundai_main_on_prev = false;
+}
+
 static bool is_msg_valid(int index) {
   bool valid = true;
   if (index != -1) {
@@ -182,8 +191,7 @@ static bool rx_msg_safety_check(const CANPacket_t *msg,
   bool valid = is_msg_valid(index);
   if (!valid) {
     exit_controls();
-    safety.lat_allowed = false;  // apex: fail closed on invalid RX
-    safety.acc_main_on = false;  // apex: require fresh driver press after fault
+    mads_lateral_fault();  // apex: fail closed on invalid RX
   }
   return valid;
 }
@@ -193,6 +201,10 @@ static bool rx_hook_copy(const CANPacket_t *msg) {
   bool whitelisted = get_addr_check_index(msg, safety_setup.current_safety_config.rx_checks, safety_setup.current_safety_config.rx_checks_len) != -1;
   if (valid && whitelisted) {
     safety_setup.current_hooks->rx(msg);
+  }
+  // apex: the LFA button isn't on every HKG car, so it can't be a required RX check and never reaches the rx hook
+  if (safety_setup.current_safety_mode == SAFETY_HYUNDAI) {
+    hyundai_lfa_button_check(msg);
   }
 
   // Handles gas, brake, and regen paddle
@@ -286,8 +298,7 @@ static void tick_copy(void) {
     if (status->lagging || !is_msg_valid(i)) {
       rx_checks_invalid = true;
       exit_controls();
-      safety.lat_allowed = false;  // apex: fail closed on lagging/invalid RX
-      safety.acc_main_on = false;  // apex: require fresh driver press after fault
+      mads_lateral_fault();  // apex: fail closed on lagging/invalid RX
     }
   }
 
@@ -308,8 +319,7 @@ static void heartbeat_check_copy(void) {
 
 static void relay_malfunction_set(void) {
   safety.relay_malfunction = true;
-  safety.lat_allowed = false;  // apex: fail closed on relay malfunction
-  safety.acc_main_on = false;  // apex: require fresh driver press after fault
+  mads_lateral_fault();  // apex: fail closed on relay malfunction
 }
 
 // exit controls on rising edge of a press, or on any press when while_held

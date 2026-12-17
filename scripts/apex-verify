@@ -9,7 +9,7 @@ if [[ -z "$PY" ]]; then
   if [[ -x /usr/local/venv/bin/python3 ]]; then
     PY=/usr/local/venv/bin/python3
   elif command -v uv >/dev/null 2>&1; then
-    exec uv run --no-project --python 3.12 --with numpy --with pycapnp==2.1.0 env PYTHON=python3 bash "$0" "$@"
+    exec uv run --no-project --python 3.12 --with numpy --with pycapnp==2.1.0 --with cffi --with crcmod --with tqdm --with pycryptodome --with ruff env PYTHON=python3 bash "$0" "$@"
   else
     PY=/usr/bin/python3
   fi
@@ -93,9 +93,50 @@ echo "==> Byte-compiling all Apex & modified Python modules"
   openpilot/selfdrive/ui/lib/prime_state.py \
   opendbc_repo/opendbc/car/hyundai/values.py \
   opendbc_repo/opendbc/car/hyundai/carcontroller.py \
-  opendbc_repo/opendbc/car/hyundai/carstate.py
+  opendbc_repo/opendbc/car/hyundai/carstate.py \
+  openpilot/system/loggerd/uploader.py \
+  openpilot/selfdrive/pandad/pandad.py
+
+# py_compile passes on an undefined name, which then kills manager at boot: look for those, and really import on the comma
+echo "==> Undefined names"
+if command -v ruff >/dev/null 2>&1; then RUFF=ruff; elif command -v uvx >/dev/null 2>&1; then RUFF="uvx ruff"; else RUFF=""; fi
+if [[ -n "$RUFF" ]]; then
+  $RUFF check --quiet --isolated --select F821,F823,E9 openpilot/apex openpilot/selfdrive openpilot/system/{loggerd,manager,hardware} jetlink_repo/jetlink opendbc_repo/opendbc/car/hyundai panda/python
+else
+  echo "    ruff not available here, skipped"
+fi
+echo "==> Importing what manager starts"
+if PYTHONPATH="$PWD" "$PY" -c "import msgq" >/dev/null 2>&1; then
+  PYTHONPATH="$PWD" "$PY" - <<'PYIMPORT'
+import importlib
+for m in ("system.manager.manager", "system.manager.process_config", "selfdrive.selfdrived.events", "selfdrive.selfdrived.selfdrived",
+          "selfdrive.controls.controlsd", "selfdrive.controls.plannerd", "selfdrive.car.card", "selfdrive.modeld.modeld",
+          "selfdrive.pandad.pandad", "selfdrive.monitoring.dmonitoringd", "selfdrive.ui.ui", "system.loggerd.deleter",
+          "system.loggerd.uploader", "system.hardware.hardwared", "apex.mads", "apex.dm_stub", "apex.models_ui", "apex.hud",
+          "apex.web.webserver", "apex.sla.mapd_manager", "apex.sla.auto_updater", "apex.jetlink.adapter", "apex.jetlink.upgrade"):
+  importlib.import_module("openpilot." + m)
+print("    all imports ok")
+PYIMPORT
+else
+  echo "    no built msgq here: run scripts/apex-verify on the comma too"
+fi
 
 echo "==> Running Apex unit & integration tests"
 PYTHONPATH="$PWD:$PWD/opendbc_repo:$PWD/jetlink_repo" "$PY" -m unittest discover -s openpilot/apex/tests -v
+
+echo "==> Panda: MADS safety logic, and firmware built from these sources"
+(cd opendbc_repo/opendbc/safety && cat safety.h declarations.h lateral.h modes/hyundai.h modes/hyundai_common.h | sha256sum | cut -c1-64) > /tmp/apex_safety_sha.$$
+if ! cmp -s /tmp/apex_safety_sha.$$ panda/board/obj/apex_safety.sha256; then
+  rm -f /tmp/apex_safety_sha.$$
+  echo "FAIL: the safety headers changed since panda_h7.bin.signed was built: run scripts/apex-build-panda" >&2
+  exit 1
+fi
+rm -f /tmp/apex_safety_sha.$$
+if "$PY" -c "import cffi" >/dev/null 2>&1 && command -v cc >/dev/null 2>&1; then
+  (cd opendbc_repo && PYTHONPATH="$PWD" "$PY" -m unittest opendbc.safety.tests.test_hyundai_mads)
+  rm -f opendbc_repo/opendbc/safety/tests/libsafety/tmp*.os
+else
+  echo "    no cffi or cc here, safety tests skipped"
+fi
 
 echo "==> Apex verification PASSED"

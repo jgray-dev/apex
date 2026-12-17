@@ -258,14 +258,6 @@ class TestMadsController(unittest.TestCase):
     en, act, paused = mc.update(make_cs(main=False), False, False, True)
     self.assertEqual((en, act, paused), (False, False, False))
 
-    # Soft fault (e.g. espActive/commIssue) disarms lateral and does NOT auto-resume when cleared
-    en, act, paused = mc.update(make_cs(main=True), False, False, True)
-    self.assertEqual((en, act, paused), (True, True, False))
-    en, act, paused = mc.update(make_cs(main=True), False, False, True, soft_blocked=True)
-    self.assertEqual((en, act, paused), (False, False, False))
-    en, act, paused = mc.update(make_cs(main=True), False, False, True, soft_blocked=False)
-    self.assertEqual((en, act, paused), (False, False, False))
-
     # OP-longitudinal never auto-arms on TCS13.ACCEnable==0 without explicit Main/LKAS/ACC press
     cp_op = types.SimpleNamespace(passive=False, openpilotLongitudinalControl=True)
     mc_op = MadsController(cp_op)
@@ -276,6 +268,88 @@ class TestMadsController(unittest.TestCase):
     cs_main_btn.buttonEvents = [types.SimpleNamespace(type=ButtonType.mainCruise, pressed=True)]
     en, act, paused = mc_op.update(cs_main_btn, False, False, True)
     self.assertEqual((en, act, paused), (True, True, False))
+
+  def _mads(self, op_long=False, main=True):
+    """A controller and a step(), from a car that's on with Cruise Main as given."""
+    from opendbc.car.structs import car
+    from openpilot.apex.mads import MadsController
+    Gear, Btn = car.CarState.GearShifter, car.CarState.ButtonEvent.Type
+    mc = MadsController(types.SimpleNamespace(passive=False, openpilotLongitudinalControl=op_long))
+    mc.feature_enabled = mc.main_enables_lat = True
+    state = dict(main=main, long=False, eps_temp=False)
+
+    def step(press=None, n=1, initialized=True, hard=False, soft=False, no_entry=False, **changes):
+      state.update(changes)
+      for i in range(n):
+        btns = [types.SimpleNamespace(type=getattr(Btn, press), pressed=True)] if press and i == 0 else []
+        cs = types.SimpleNamespace(
+          cruiseState=types.SimpleNamespace(available=state["main"]), buttonEvents=btns,
+          steerFaultPermanent=False, steerFaultTemporary=state["eps_temp"], canValid=True, gearShifter=Gear.drive,
+          doorOpen=False, brakeHoldActive=False, parkingBrake=False)
+        out = mc.update(cs, state["long"], state["long"], initialized, hard_blocked=hard, soft_blocked=soft, no_entry=no_entry)
+        if press and i == 0:
+          step.refused = mc.refused
+      return out[1]
+    return step
+
+  def test_mads_lfa_press_always_toggles(self):
+    for op_long in (False, True):
+      with self.subTest(op_long=op_long):
+        step = self._mads(op_long, main=op_long)  # stock SCC: Main off. OP long: Main isn't on CAN, reads on
+        self.assertFalse(step())
+        self.assertTrue(step("lkas"))
+        self.assertTrue(step(n=500))
+        self.assertFalse(step("lkas"))
+        self.assertFalse(step(n=500))
+        self.assertTrue(step("lkas"))
+
+  def test_mads_lfa_off_survives_engaging_acc(self):
+    step = self._mads()
+    self.assertTrue(step())
+    self.assertFalse(step("lkas"))
+    self.assertFalse(step(long=True, n=10))
+    self.assertTrue(step("lkas"))
+    self.assertTrue(step(long=False, n=10))
+
+  def test_mads_refused_press_is_reported(self):
+    step = self._mads(main=False)
+    self.assertFalse(step("lkas", no_entry=True))
+    self.assertTrue(step.refused)
+    self.assertFalse(step("lkas", initialized=False))
+    self.assertTrue(step.refused)
+    self.assertTrue(step("lkas"))
+    self.assertFalse(step.refused)
+
+  def test_mads_soft_fault_grace(self):
+    step = self._mads()
+    self.assertTrue(step())
+    self.assertTrue(step(soft=True, no_entry=True, n=20))     # a blip never costs the driver steering
+    self.assertTrue(step())
+    self.assertTrue(step(soft=True, no_entry=True, n=299))
+    self.assertFalse(step(soft=True, no_entry=True))          # 3 s of it does
+    self.assertFalse(step(n=500))                             # and Main still being on doesn't bring it back
+    self.assertTrue(step("lkas"))
+
+  def test_mads_soft_fault_after_acc_timed_out(self):
+    step = self._mads()
+    self.assertTrue(step(long=True, n=10))
+    self.assertFalse(step(long=False, soft=True, no_entry=True))
+
+  def test_mads_hard_fault_needs_a_press(self):
+    step = self._mads()
+    self.assertTrue(step())
+    self.assertFalse(step(hard=True, no_entry=True))
+    self.assertFalse(step(n=500))
+    self.assertTrue(step(long=True, n=5))                     # engaging ACC is a press too
+    step = self._mads()
+    self.assertFalse(step(hard=True, no_entry=True, n=50))    # a fault before it ever steered costs nothing
+    self.assertTrue(step())
+
+  def test_mads_driver_eps_cutout_resumes(self):
+    step = self._mads()
+    self.assertTrue(step())
+    self.assertFalse(step(eps_temp=True, n=100))
+    self.assertTrue(step(eps_temp=False))
 
   def test_dm_stub_valid_capnp_schema(self):
     from openpilot.cereal import log
@@ -289,6 +363,66 @@ class TestMadsController(unittest.TestCase):
     state.visionPolicyState.uncertainOffroadAlertPercent = 0
     self.assertFalse(state.lockout)
     self.assertEqual(state.visionPolicyState.uncertainOffroadAlertPercent, 0)
+
+
+class TestDeviceRegressions(unittest.TestCase):
+  def test_drive_recorded_before_the_clock_was_set_is_kept(self):
+    from openpilot.apex.web import drive_retention as dr
+    with tempfile.TemporaryDirectory() as td:
+      now = dr.CLOCK_FLOOR + 60 * 86400
+      for name, mtime in (("00000001--a--0", 1760000000), ("00000002--b--0", now - 30 * 86400), ("00000003--c--0", now - 60)):
+        os.mkdir(Path(td) / name)
+        os.utime(Path(td) / name, (mtime, mtime))
+      self.assertEqual(dr.expired_routes(td, os.listdir(td), now), {"00000002--b"})
+
+  def test_map_download_survives_a_reboot(self):
+    try:
+      from openpilot.apex.sla import mapd_manager as mm
+    except ImportError:
+      self.skipTest("needs the built msgq (runs on the comma)")
+    with tempfile.TemporaryDirectory() as td:
+      d = Path(td)
+      with mock.patch.multiple(mm, CONFIG_DIR=d, MEM_PARAMS_DIR=d / "mem", OSM_UPDATE_FLAG=d / "flag", OSM_DOWNLOADED_TS=d / "ts",
+                               OSM_IN_PROGRESS=d / "busy", OSM_TILES=d / "offline", _asked_at=0.0, _asks=0):
+        mm.request_osm_download("US")
+        mm._process_pending_download()
+        self.assertIn("US", mm._read_mem("OSMDownloadLocations"))
+        mm._write_mem("OSMDownloadLocations", "")     # an idle mapd wrote over it before reading: asked again
+        mm._process_pending_download()
+        self.assertIn("US", mm._read_mem("OSMDownloadLocations"))
+        self.assertFalse((d / "ts").exists())
+        mm._write_mem("OSMDownloadLocations", "")     # reboot halfway
+        mm.resume_interrupted_download()
+        mm._process_pending_download()
+        self.assertIn("US", mm._read_mem("OSMDownloadLocations"))
+        (d / "offline").mkdir()
+        mm._write_mem("OSMDownloadLocations", "")
+        mm._asked_at -= 600
+        mm._process_pending_download()
+        self.assertTrue((d / "ts").exists())
+        self.assertFalse((d / "busy").exists())
+
+  def test_web_version_runs_git_once_while_driving(self):
+    from openpilot.apex.web import webserver as ws
+    with mock.patch.object(ws, "_version_cache", None), mock.patch.object(ws, "_is_offroad", return_value=False), \
+         mock.patch.object(ws, "_run_git", return_value=(0, "x")) as git:
+      first = ws._version_info()
+      calls = git.call_count
+      self.assertEqual(ws._version_info(), first)
+      self.assertEqual(git.call_count, calls)
+
+  def test_rejected_small_model_goes_back_to_builtin(self):
+    from openpilot.apex import models_ui
+    with tempfile.TemporaryDirectory() as td:
+      d = Path(td)
+      (d / "old.pkl").write_bytes(b"x")
+      with mock.patch.object(apex, "CONFIG_DIR", d), mock.patch.object(apex, "CONFIG_PATH", d / "config.json"), \
+           mock.patch.object(models_ui, "SMALL_MODELS_DIR", d):
+        self.assertTrue(models_ui.select_small_model("old")["ok"])
+        self.assertEqual(models_ui.resolve_small_model_path(Path("builtin")), d / "old.pkl")
+        models_ui.reject_small_model("ValueError: no")
+        self.assertEqual(models_ui.resolve_small_model_path(Path("builtin")), Path("builtin"))
+        self.assertIn("old", models_ui.small_model_error())
 
 
 class TestSpeedLimitAssist(unittest.TestCase):

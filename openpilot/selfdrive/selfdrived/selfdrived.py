@@ -137,6 +137,9 @@ class SelfdriveD:
     self.dm_uncertain_alerted = False
     self.state_machine = StateMachine()
     self.mads = MadsController(self.CP)  # apex: independent lateral & longitudinal MADS
+    self._tx_blocked_prev = 0
+    self._lat_blocked_count = 0
+    self._panda_ready_count = 0
     self.jetlink_swaps = jetlink_adapter.hooks().swap_events(DT_CTRL)  # apex: silent mid-drive model swap tracker
     self.rk = Ratekeeper(100, print_delay_threshold=None)
 
@@ -366,6 +369,23 @@ class SelfdriveD:
       if log.PandaState.FaultType.relayMalfunction in pandaState.faults:
         self.events.add(EventName.relayMalfunction)
 
+    # apex: the panda is refusing our steering while MADS thinks it's on (nothing else compares the two in lateral-only).
+    # Say so and stop, rather than starve the EPS of LKAS11 for the rest of the drive
+    if self.sm.updated['pandaStates'] and len(self.sm['pandaStates']):
+      ps = self.sm['pandaStates'][0]
+      blocked = ps.safetyTxBlocked - self._tx_blocked_prev
+      self._tx_blocked_prev = ps.safetyTxBlocked
+      lat_blocked = self.mads.active and not ps.controlsAllowed and blocked >= 5
+      self._lat_blocked_count = self._lat_blocked_count + 1 if lat_blocked else 0
+      # the panda gets the car's safety mode up to seconds after we initialize, and blocks all steering until then
+      if self._panda_ready_count < 3 and len(self.CP.safetyConfigs):
+        ready = ps.safetyModel == self.CP.safetyConfigs[0].safetyModel and not ps.safetyRxChecksInvalid
+        self._panda_ready_count = self._panda_ready_count + 1 if ready else 0
+    if self._lat_blocked_count >= 2:
+      self._lat_blocked_count = 0
+      cloudlog.event("apex.mads_panda_mismatch", error=True)
+      self.events.add(EventName.controlsMismatch)
+
     # Handle HW and system malfunctions
     # Order is very intentional here. Be careful when modifying this.
     # All events here should at least have NO_ENTRY and SOFT_DISABLE.
@@ -550,8 +570,10 @@ class SelfdriveD:
     if (self.mads.enabled or mads_was_enabled) and not self.enabled:  # apex: show alerts when MADS is active or just fault-disarmed
       alert_types.update({ET.WARNING, ET.SOFT_DISABLE, ET.IMMEDIATE_DISABLE})
       clear_event_types.discard(ET.WARNING)
+    if self.mads.refused and not self.enabled:  # apex: LFA pressed and steering can't start, show why
+      alert_types.add(ET.NO_ENTRY)
     alerts = self.events.create_alerts(list(alert_types), [self.CP, CS, self.sm, self.is_metric,
-                                                           self.state_machine.soft_disable_timer, pers])
+                                                           self.state_machine.soft_disable_timer if self.enabled else self.mads.soft_timer, pers])
     self.AM.add_many(self.sm.frame, alerts)
     self.AM.process_alerts(self.sm.frame, clear_event_types)
 
@@ -602,12 +624,21 @@ class SelfdriveD:
       ET.SOFT_DISABLE in EVENTS.get(e, {}) and e not in _MADS_SOFT_EXEMPT
       for e in self.events.names
     )
-    # When ACC is enabled, let StateMachine's soft-disable timer govern both axes together so a 1-frame
-    # transient soft fault never leaves ACC on with steering silently off; in lateral-only, disarm immediately.
+    # When ACC is enabled, let StateMachine's soft-disable timer govern both axes together so a transient soft fault
+    # never leaves ACC on with steering silently off; in lateral-only MadsController gives the same 3 s grace.
     mads_soft_blocked = has_soft_fault and (not self.enabled or self.state_machine.state == State.disabled)
-    mads_no_entry = self.events.contains(ET.NO_ENTRY)
+    # Only real faults keep the LFA button from working, not the conditions that only ACC needs
+    _MADS_NO_ENTRY_EXEMPT = {
+      EventName.wrongCarMode, EventName.pedalPressed, EventName.buttonCancel, EventName.resumeBlocked,
+      EventName.wrongCruiseMode, EventName.belowEngageSpeed, EventName.parkBrake, EventName.doorOpen,
+      EventName.wrongGear, EventName.reverseGear, EventName.seatbeltNotLatched, EventName.espDisabled,
+    }
+    mads_no_entry = any(
+      ET.NO_ENTRY in EVENTS.get(e, {}) and e not in _MADS_NO_ENTRY_EXEMPT
+      for e in self.events.names
+    )
     self.mads.update(
-      CS, self.enabled, self.active, self.initialized,
+      CS, self.enabled, self.active, self.initialized and self._panda_ready_count >= 3,
       hard_blocked=mads_hard_blocked, soft_blocked=mads_soft_blocked, no_entry=mads_no_entry,
     )
     self.update_alerts(CS, mads_was_enabled=mads_was_enabled)

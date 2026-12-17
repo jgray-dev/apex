@@ -1,0 +1,18 @@
+#!/usr/bin/env bash
+# Build and sign the panda firmware in docker from the committed tree, and put the app image in place.
+# The bootstub is left alone: this comma's internal panda is only ever flashed over SPI by its own (see AGENTS.md).
+set -euo pipefail
+cd "$(git rev-parse --show-toplevel)"
+[[ -z "$(git status --porcelain -- panda opendbc_repo)" ]] || { echo "commit the panda/opendbc changes first, the version is the commit" >&2; exit 1; }
+docker image inspect apex-panda-builder >/dev/null 2>&1 || docker build -t apex-panda-builder - <<'DOCKER'
+FROM ubuntu:24.04
+ENV DEBIAN_FRONTEND=noninteractive
+RUN apt-get update -qq && apt-get install -y -qq --no-install-recommends gcc-arm-none-eabi scons python3 git && rm -rf /var/lib/apt/lists/*
+DOCKER
+tmp=$(mktemp -d); trap 'rm -rf "$tmp"' EXIT
+git clone -q . "$tmp/src"
+docker run --rm -v "$tmp/src:/w" -w /w/panda apex-panda-builder bash -c \
+  "git config --global --add safe.directory /w; PYTHONPATH=/w:/w/opendbc_repo scons -Q -j8 board/obj/panda_h7.bin.signed >/tmp/l 2>&1 || { cat /tmp/l; exit 1; }; chown -R $(id -u):$(id -g) /w"
+for f in panda_h7.bin.signed panda_h7/main.bin panda_h7/main.elf version; do cp "$tmp/src/panda/board/obj/$f" "panda/board/obj/$f"; done
+(cd opendbc_repo/opendbc/safety && cat safety.h declarations.h lateral.h modes/hyundai.h modes/hyundai_common.h | sha256sum | cut -c1-64) > panda/board/obj/apex_safety.sha256
+echo "built $(cat panda/board/obj/version)"

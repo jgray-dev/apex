@@ -53,11 +53,20 @@ def resolve_small_model_path(default_path: Path) -> Path:
   return default_path
 
 
+def reject_small_model(error: str) -> None:
+  """modeld couldn't run the selected model: go back to the built-in one and keep the reason for the UI."""
+  save_config({"small_model": "", "small_model_error": f"{selected_small_model()}: {error}"[:300]})
+
+
+def small_model_error() -> str:
+  return str(load_config().get("small_model_error", "") or "")
+
+
 def select_small_model(name: str) -> dict[str, Any]:
   name = (name or "").strip() or BUILTIN_MODEL_NAME
   models = list_small_models()
   match = next((m for m in models if m["name"] == name), None)
   if match is None:
     return {"ok": False, "error": f"Small model not found: {name}"}
-  save_config({"small_model": match["name"]})
+  save_config({"small_model": match["name"], "small_model_error": ""})
   return {"ok": True, "selected": match["name"], "models": models}

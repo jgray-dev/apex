@@ -179,6 +179,17 @@ def _adapter_class():
         install()
       return super().model_face()
 
+    def small_reset(self, small):
+      # OP 1.0's ModelState swaps its recurrent buffers with the outputs every frame, so after an odd number of frames
+      # the stock reset zeroes the wrong half and a fallback starts from a stale history. Zero both
+      try:
+        queues = [q for name, nxt in small.state_pairs.items() for q in (small.input_queues[name], small.outputs[nxt])]
+        packed = small.packed_input
+      except (AttributeError, KeyError):
+        return super().small_reset(small)
+      from jetlink.openpilot.warp import reset_queues
+      return reset_queues(queues, (packed,), getattr(small, "prev_desire", None))
+
     def engaged(self, sm) -> bool:
       if super().engaged(sm):
         return True

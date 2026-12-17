@@ -143,16 +143,12 @@ static void hyundai_rx_hook(const CANPacket_t *msg) {
   // apex: MADS independent lateral permission tracks MainMode_ACC (SCC11) edges on stock-SCC
   if (!safety_setup.hyundai_longitudinal && msg_matches(msg, 0x420U, safety_setup.hyundai_camera_scc ? 2U : 0U)) {
     bool main_on = GET_BIT(msg, 0U);
-    if (!main_on) {
-      safety.acc_main_on = false;
-    } else if (!safety.hyundai_main_on_prev) {
-      safety.acc_main_on = true;
-    } else {
-      // keep latched state (prevents auto-resume after fault without re-toggling Main)
+    // edges only: the LFA button can latch lateral while Main is off
+    if (main_on != safety.hyundai_main_on_prev) {
+      safety.mads_latch = main_on;
     }
     safety.hyundai_main_on_prev = main_on;
-    safety.lat_allowed = ((safety_setup.alternative_experience & ALT_EXP_MADS) != 0) &&
-                         safety.acc_main_on && !safety.safety_rx_checks_invalid && !safety.relay_malfunction;
+    hyundai_mads_update();
   }
 
   if (msg_matches(msg, 0x251U, 0U)) {
@@ -192,11 +188,11 @@ static void hyundai_rx_hook(const CANPacket_t *msg) {
   if (msg_matches(msg, 0x394U, 0U)) {
     safety.brake_pressed = ((msg->data[5] >> 5U) & 0x3U) == 0x2U;
     // apex: on OP-longitudinal, TCS13.ACCEnable != 0 is a hard ACC fault -> drop MADS lateral
-    // (never auto-arm from ACCEnable == 0; arming requires Main or SET/RES press in CLU11)
+    // (never auto-arm from ACCEnable == 0; arming requires a Main, SET/RES or LFA press)
     if (safety_setup.hyundai_longitudinal) {
       bool acc_ok = ((msg->data[5] >> 3U) & 0x3U) == 0U;
       if (!acc_ok) {
-        safety.acc_main_on = false;
+        safety.mads_latch = false;
         safety.lat_allowed = false;
       }
     }

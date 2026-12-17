@@ -33,6 +33,8 @@ MAPD_VER_FILE = OSM_ROOT / "mapd_version"
 MEM_PARAMS_DIR = Path("/dev/shm/params/d")
 OSM_UPDATE_FLAG = CONFIG_DIR / "osm_update_requested"
 OSM_DOWNLOADED_TS = CONFIG_DIR / "osm_downloaded_ts"
+OSM_IN_PROGRESS = CONFIG_DIR / "osm_download_in_progress"  # region mapd is fetching: a reboot or drive mid-download resumes it
+OSM_TILES = OSM_ROOT / "offline"
 
 EARTH_RADIUS_M = 6371000.0
 
@@ -92,24 +94,63 @@ def request_osm_download(state: str | None = None) -> None:
   OSM_UPDATE_FLAG.write_text(region, encoding="utf-8")
 
 
+def resume_interrupted_download() -> None:
+  """At start: ask again for what the last run never finished. A build before 1.0.1 recorded the time it asked, not the
+  time it finished, so no tiles on disk means never downloaded whatever the record says."""
+  try:
+    if OSM_IN_PROGRESS.is_file() and not OSM_UPDATE_FLAG.is_file():
+      request_osm_download(OSM_IN_PROGRESS.read_text(encoding="utf-8").strip() or None)
+    if not OSM_TILES.is_dir():
+      OSM_DOWNLOADED_TS.unlink(missing_ok=True)
+  except OSError:
+    pass
+
+
+_asked_at = 0.0
+_asks = 0
+
+
+def _ask_mapd(region: str) -> None:
+  global _asked_at, _asks
+  everywhere = region.upper() in ("US", "ALL", "")
+  payload = json.dumps({"nations": ["US"] if everywhere else [], "states": [] if everywhere else [region.upper()]})
+  _write_mem("OSMDownloadLocations", payload)
+  _asked_at = time.monotonic()
+  _asks += 1
+  cloudlog.warning(f"apex/mapd: queued OSM map download {payload}")
+
+
+def _note_finished_download() -> None:
+  """mapd empties its request once it has fetched everything. It also writes it empty while idle, so one gone within
+  seconds was overwritten before mapd saw it: ask again."""
+  global _asks
+  if not OSM_IN_PROGRESS.is_file() or _read_mem("OSMDownloadLocations"):
+    return
+  try:
+    if time.monotonic() - _asked_at < 3.0 and _asks < 5:
+      _ask_mapd(OSM_IN_PROGRESS.read_text(encoding="utf-8").strip())
+      return
+    _asks = 0
+    if not OSM_TILES.is_dir():
+      return
+    OSM_IN_PROGRESS.unlink(missing_ok=True)
+    OSM_DOWNLOADED_TS.write_text(str(time.time()), encoding="utf-8")
+    cloudlog.warning("apex/mapd: OSM map download finished")
+  except OSError:
+    pass
+
+
 def _process_pending_download() -> None:
   if not OSM_UPDATE_FLAG.is_file():
+    _note_finished_download()
     return
   try:
     region = OSM_UPDATE_FLAG.read_text(encoding="utf-8").strip() or "US"
+    OSM_IN_PROGRESS.write_text(region, encoding="utf-8")
     OSM_UPDATE_FLAG.unlink(missing_ok=True)
   except OSError:
     return
-  nations = ["US"] if region.upper() in ("US", "ALL", "") else []
-  states = [] if region.upper() in ("US", "ALL", "") else [region.upper()]
-  payload = json.dumps({"nations": nations, "states": states})
-  _write_mem("OSMDownloadLocations", payload)
-  try:
-    CONFIG_DIR.mkdir(parents=True, exist_ok=True)
-    OSM_DOWNLOADED_TS.write_text(str(time.time()), encoding="utf-8")
-  except OSError:
-    pass
-  cloudlog.warning(f"apex/mapd: queued OSM map download {payload}")
+  _ask_mapd(region)
 
 
 def main() -> None:
@@ -131,6 +172,7 @@ def main() -> None:
             _write_mem("OSMDownloadBounds", _read_mem("OSMDownloadBounds"))
             proc = subprocess.Popen([str(MAPD_BIN)], cwd=str(OSM_ROOT))
             cloudlog.info("apex/mapd: started mapd binary")
+            resume_interrupted_download()
           except Exception:
             cloudlog.exception("apex/mapd: failed to launch mapd")
 

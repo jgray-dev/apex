@@ -153,11 +153,8 @@ def compile_copy(tensor: Tensor) -> Callable[[], Tensor]:
 class ModelState:
   prev_desire: np.ndarray  # for tracking the rising edge of the pulse
 
-  def __init__(self, cam_w: int, cam_h: int, chestnut: bool):
-    pkl_path = modeld_pkl_path(chestnut)
-    if not chestnut:  # apex: honor selected on-device small model from /data/apex/models/
-      from openpilot.apex.models_ui import resolve_small_model_path
-      pkl_path = resolve_small_model_path(pkl_path)
+  def __init__(self, cam_w: int, cam_h: int, chestnut: bool, pkl_path=None):
+    pkl_path = pkl_path or modeld_pkl_path(chestnut)
     jits = load_oob(pkl_path, chestnut)
     self.model_device = jits['input_specs']['new_img'][2]
     self.input_shapes = {name: (shape, np.dtype(dtype)) for name, (shape, dtype, _) in jits['input_specs'].items()}
@@ -247,6 +244,26 @@ class ModelState:
     self.prev_desire[:] = 0
 
 
+def load_small_model(cam_w: int, cam_h: int) -> ModelState:
+  """apex: the on-device model picked in Settings, or the built-in one if it can't run here."""
+  builtin = modeld_pkl_path(False)
+  try:
+    from openpilot.apex.models_ui import reject_small_model, resolve_small_model_path
+    picked = resolve_small_model_path(builtin)
+  except Exception:
+    cloudlog.exception("could not read the selected small model")
+    picked = builtin
+  if picked != builtin:
+    try:
+      model = ModelState(cam_w, cam_h, False, picked)
+      model.warmup()  # a model built for another openpilot often loads and only fails on its first frame
+      return model
+    except Exception as e:
+      cloudlog.exception(f"selected small model failed, using the built-in one: {picked}")
+      reject_small_model(f"{type(e).__name__}: {e}")
+  return ModelState(cam_w, cam_h, False)
+
+
 def main(demo=False):
   cloudlog.warning("modeld init")
 
@@ -312,7 +329,7 @@ def main(demo=False):
     else:
       params.put_bool("ChestnutActive", model is not None)
 
-  small_model = ModelState(cam_w, cam_h, False) if model is None or CHESTNUT else None
+  small_model = load_small_model(cam_w, cam_h) if model is None or CHESTNUT else None
   if model is None:
     model = small_model
   assert model is not None

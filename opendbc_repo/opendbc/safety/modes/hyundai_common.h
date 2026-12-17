@@ -38,6 +38,24 @@ static void hyundai_common_init(uint16_t param) {
 #endif
 }
 
+// apex: MADS lateral permission, independent of controls_allowed
+static void hyundai_mads_update(void) {
+  safety.lat_allowed = ((safety_setup.alternative_experience & ALT_EXP_MADS) != 0) &&
+                       safety.mads_latch && !safety.safety_rx_checks_invalid && !safety.relay_malfunction;
+}
+
+// apex: BCM_PO_11.LDA_BTN, the LFA/LKAS button on the steering wheel
+static void hyundai_lfa_button_check(const CANPacket_t *msg) {
+  if (msg_matches(msg, 0x391U, 0U, 8U)) {
+    const bool lfa_button = GET_BIT(msg, 4U);
+    if (lfa_button && !safety.hyundai_lfa_button_prev) {
+      safety.mads_latch = true;
+      hyundai_mads_update();
+    }
+    safety.hyundai_lfa_button_prev = lfa_button;
+  }
+}
+
 static void hyundai_common_cruise_state_check(const bool cruise_engaged) {
   // some newer HKG models can re-enable after spamming cancel button,
   // so keep track of user button presses to deny engagement if no interaction
@@ -45,6 +63,7 @@ static void hyundai_common_cruise_state_check(const bool cruise_engaged) {
   // enter controls on rising edge of ACC and recent user button press, exit controls when ACC off
   if (cruise_engaged && !safety.cruise_engaged_prev && (safety.hyundai_last_button_interaction < HYUNDAI_PREV_BUTTON_SAMPLES)) {
     enter_controls();
+    safety.mads_latch = true;  // apex: engaging ACC also asks for steering
   }
 
   if (!cruise_engaged) {
@@ -61,10 +80,10 @@ static void hyundai_common_cruise_buttons_check(const uint8_t cruise_button, con
   }
 
   if (safety_setup.hyundai_longitudinal) {
-    // apex: OP-long MADS requires an explicit Main or SET/RES press to latch lateral permission ON
-    // (never toggles out of sync with Python MadsController; faults still clear both flags)
+    // apex: a Main, SET/RES or LFA press latches lateral permission on. It is never a toggle, so it can't drift out of
+    // sync with MadsController: selfdrived decides when to steer, faults still clear the latch
     if (main_button && !safety.hyundai_main_button_prev) {
-      safety.acc_main_on = true;
+      safety.mads_latch = true;
     }
     safety.hyundai_main_button_prev = main_button;
 
@@ -73,16 +92,15 @@ static void hyundai_common_cruise_buttons_check(const uint8_t cruise_button, con
     bool res = (cruise_button != HYUNDAI_BTN_RESUME) && (safety.cruise_button_prev == HYUNDAI_BTN_RESUME);
     if (set || res) {
       enter_controls();
-      safety.acc_main_on = true;
+      safety.mads_latch = true;  // apex
     }
 
-    // exit controls on cancel press (keeps acc_main_on latched for MADS lateral)
+    // exit controls on cancel press (MADS lateral stays latched)
     if (cruise_button == HYUNDAI_BTN_CANCEL) {
       exit_controls();
     }
 
-    safety.lat_allowed = ((safety_setup.alternative_experience & ALT_EXP_MADS) != 0) &&
-                         safety.acc_main_on && !safety.safety_rx_checks_invalid && !safety.relay_malfunction;
+    hyundai_mads_update();
 
     safety.cruise_button_prev = cruise_button;
   }

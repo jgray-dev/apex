@@ -23,6 +23,7 @@ inside the function that needs it.
 from __future__ import annotations
 
 import ctypes
+import logging
 import pickle
 from pathlib import Path
 
@@ -161,7 +162,10 @@ class Warp:
     out = jit.captured.ret.uop.base.buffer
     self._device = out.device
     if self._device.startswith('QCOM'):
-      make_coherent(out)
+      try:
+        make_coherent(out)
+      except Exception:  # apex: only a speed-up (~3 ms a frame); the buffer it already has reads right, just uncached
+        logging.getLogger('jetlink').exception("jetlink: the warp's output stays uncached")
     # the two buffers every frame passes, written in place by start()
     self._tensors = {name: Tensor(np.zeros(shape, dtype=dtype), device=device).realize()
                      for name, (shape, dtype, device) in specs.items()}
@@ -202,9 +206,12 @@ def make_coherent(out) -> None:
   would keep writing the memory this frees."""
   from tinygrad.device import Device
   dev = Device[out.device]
-  mem = dev._gpu_alloc(out.nbytes, flags=COHERENT_WRITEBACK)
+  # apex: openpilot 1.0's tinygrad moved these onto the device's kernel interface
+  iface = getattr(dev, 'iface', None)
+  alloc, free = (iface.alloc, iface.free) if iface is not None else (dev._gpu_alloc, dev._gpu_free)
+  mem = alloc(out.nbytes, flags=COHERENT_WRITEBACK)
   if mem.meta[0].flags & COHERENT_WRITEBACK != COHERENT_WRITEBACK:
-    dev._gpu_free(mem)
+    free(mem)
     raise RuntimeError(f"the GPU driver kept back IO-coherent memory (flags {mem.meta[0].flags:#x})")
   out.deallocate()
   out.allocate(opaque=mem)

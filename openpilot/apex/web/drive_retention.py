@@ -14,6 +14,9 @@ import tempfile
 import time
 
 RETENTION_DAYS = 7
+# Apex's first drive. The comma has no clock until it gets GPS or a network: a drive recorded before that carries the OS
+# build's date, and would look months old (and be deleted) the moment the clock is set
+CLOCK_FLOOR = 1796083200  # 2026-12-01
 CLEANUP_INTERVAL = 60.0
 _MANIFEST = '.fp_saved_drives.json'
 _LOCK = '.fp_drive_retention.lock'
@@ -124,7 +127,7 @@ def expired_routes(root, dirs, now=None):
   # Filesystem mtime is wall clock, including across reboots; monotonic is
   # only appropriate for scheduling the cleanup loop, not comparing mtimes.
   cutoff = (time.time() if now is None else now) - RETENTION_DAYS * 86400  # noqa: TID251
-  return {route for route, modified in newest.items() if 0 < modified < cutoff and route not in active}
+  return {route for route, modified in newest.items() if CLOCK_FLOOR < modified < cutoff and route not in active}
 
 
 _CLIP_PINS = '.fp_feedback_pins.json'

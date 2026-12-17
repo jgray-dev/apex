@@ -12,13 +12,14 @@ from __future__ import annotations
 import time
 
 from openpilot.apex import load_config
-from openpilot.apex.sla.mapd_manager import OSM_DOWNLOADED_TS, ensure_mapd_binary, request_osm_download
+from openpilot.apex.sla.mapd_manager import OSM_DOWNLOADED_TS, OSM_IN_PROGRESS, OSM_UPDATE_FLAG, ensure_mapd_binary, request_osm_download
 from openpilot.cereal import log
 import openpilot.cereal.messaging as messaging
 from openpilot.common.realtime import Ratekeeper
 from openpilot.common.swaglog import cloudlog
 
 OFFROAD_WIFI_MIN_S = 15 * 60
+FIRST_MAPS_WIFI_S = 30  # no maps at all means no speed limits: don't wait for a long stop
 OSM_MIN_REFRESH_S = 7 * 24 * 3600
 
 
@@ -43,7 +44,7 @@ class OffroadAutoUpdater:
 
   def _refresh_maps(self) -> None:
     age = self._osm_age_s()
-    if age < OSM_MIN_REFRESH_S:
+    if age < OSM_MIN_REFRESH_S or OSM_IN_PROGRESS.is_file() or OSM_UPDATE_FLAG.is_file():
       return
     cloudlog.info(f"apex/auto_updater: OSM maps {age / 86400.0:.1f}d old, queueing refresh")
     ensure_mapd_binary()
@@ -67,7 +68,8 @@ class OffroadAutoUpdater:
       return
     if self.wifi_connected_since is None:
       self.wifi_connected_since = now
-    if (now - self.wifi_connected_since) < OFFROAD_WIFI_MIN_S:
+    no_maps = not OSM_DOWNLOADED_TS.is_file()
+    if (now - self.wifi_connected_since) < (FIRST_MAPS_WIFI_S if no_maps else OFFROAD_WIFI_MIN_S):
       return
     if self.last_trigger_mono is not None and (now - self.last_trigger_mono) < OFFROAD_WIFI_MIN_S:
       return
