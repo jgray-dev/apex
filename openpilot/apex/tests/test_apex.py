@@ -222,49 +222,53 @@ class TestModelSettleAndBlinkerPause(unittest.TestCase):
     for i in range(22):
       t = 10.0 + i * 0.05
       settled.append(ms.update(m, now=t, received=t, stamp=int(t * 1e9), valid=True, speed=15.0, measured_curvature=0.0))
-    self.assertFalse(any(settled[:20]))  # 1.0 s of agreement first
+    self.assertFalse(any(settled[:10]))  # 0.5 s of agreement first
     self.assertTrue(settled[-1])
 
-  def test_blinker_pause_stays_off_until_model_consistent(self):
-    from openpilot.apex.lateral.blinker_pause import BlinkerPauseLateral
-    bp = BlinkerPauseLateral()
-    bp.enabled = True
-    bp.min_speed_ms = 30.0
-    bp.reengage_delay = 0.0
-    m = self._make_model(0.0, 0.0)
-    cs_blink = types.SimpleNamespace(leftBlinker=True, rightBlinker=False, vEgo=15.0)
-    self.assertTrue(bp.update(cs_blink, model=m, now=1.0, received=1.0, stamp=100, valid=True, measured_curvature=0.0))
-    # Blinker turns off: stays paused while model settles
-    cs_off = types.SimpleNamespace(leftBlinker=False, rightBlinker=False, vEgo=15.0)
-    self.assertTrue(bp.update(cs_off, model=m, now=1.05, received=1.05, stamp=105, valid=True, measured_curvature=0.0))
-    # Releases with reason='model' only after 1.0 s of consistent 20 Hz frames
-    paused = True
-    for i in range(2, 40):
-      t = 1.0 + i * 0.05
-      paused = bp.update(cs_off, model=m, now=t, received=t, stamp=int(t * 1e9), valid=True, measured_curvature=0.0)
-      if not paused:
-        break
-    self.assertFalse(paused)
-    self.assertEqual(bp.release_reason, "model")
-    self.assertGreaterEqual(t, 2.05 - 1e-9)
-
-  def test_blinker_pause_waits_out_a_model_that_disagrees(self):
+  def _pause(self):
     from openpilot.apex.lateral.blinker_pause import BlinkerPauseLateral
     bp = BlinkerPauseLateral()
     bp.refresh_config = lambda force=False: None
     bp.enabled, bp.min_speed_ms, bp.reengage_delay = True, 30.0, 0.0
-    m = self._make_model(0.01)  # asks for a turn the wheel is not making
+    return bp
+
+  def _drive(self, bp, model, blinker_until, t_end):
+    """Blinker on until blinker_until (CarState time), then off. Returns (time steering came back, reason)."""
     cs = types.SimpleNamespace(leftBlinker=True, rightBlinker=False, vEgo=15.0)
+    for i in range(int(t_end * 100)):
+      t = i * 0.01
+      cs.leftBlinker = t < blinker_until
+      m = model(t) if callable(model) else model
+      received = 10.0 + (i - i % 5) * 0.01  # model at 20 Hz, controls at 100 Hz
+      if not bp.update(cs, model=m, now=10.0 + t, received=received, stamp=int(received * 1e9), valid=True, measured_curvature=0.0):
+        return t, bp.release_reason
+    return None, bp.release_reason
 
-    def step(t):
-      return bp.update(cs, model=m, now=t, received=t, stamp=int(t * 1e9), valid=True, measured_curvature=0.0)
+  def test_blinker_resume_is_immediate_when_the_model_already_agrees(self):
+    t, reason = self._drive(self._pause(), self._make_model(0.0), blinker_until=2.0, t_end=4.0)
+    self.assertEqual(reason, "model")
+    self.assertAlmostEqual(t, 2.0, delta=0.06)
 
-    self.assertTrue(step(1.0))
+  def test_blinker_resume_waits_for_half_a_second_of_agreement(self):
+    turning, straight = self._make_model(0.01), self._make_model(0.0)  # 0.01 * 15^2 = 2.25 m/s^2: not ready
+    t, reason = self._drive(self._pause(), lambda t: turning if t < 2.2 else straight, blinker_until=2.0, t_end=4.0)
+    self.assertEqual(reason, "model")
+    self.assertGreaterEqual(t, 2.7 - 1e-9)
+    self.assertLess(t, 2.8)
+
+  def test_blinker_resume_gives_up_waiting_after_one_second(self):
+    # 1.0 s after CarState drops the blinker, which it holds 0.5 s past the last flash
+    t, reason = self._drive(self._pause(), self._make_model(0.01), blinker_until=2.0, t_end=6.0)
+    self.assertEqual(reason, "timeout")
+    self.assertAlmostEqual(t, 3.0, delta=0.011)
+
+  def test_blinker_stays_paused_without_a_model(self):
+    bp = self._pause()
+    cs = types.SimpleNamespace(leftBlinker=True, rightBlinker=False, vEgo=15.0)
+    self.assertTrue(bp.update(cs, now=1.0))
     cs.leftBlinker = False
-    for i in range(1, 100):
-      self.assertTrue(step(1.0 + i * 0.05))
-    self.assertFalse(step(6.1))
-    self.assertEqual(bp.release_reason, "timeout")
+    self.assertTrue(bp.update(cs, now=1.1))
+    self.assertTrue(bp.update(cs, now=9.0))
 
 
 class TestAutoLaneChange(unittest.TestCase):

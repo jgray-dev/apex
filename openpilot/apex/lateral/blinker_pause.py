@@ -1,8 +1,9 @@
 """Apex post-blinker lateral pause with Funnypilot ModelSettle consistency handover.
 
 Pauses lateral when a single blinker turns on below the configured speed threshold and
-keeps steering OFF after the blinker turns off until ModelSettle confirms overlapping
-model plans have agreed with each other and with the wheel for 1.0 s. A 5 s timeout stops it staying off forever.
+keeps steering OFF after the blinker turns off until ModelSettle confirms overlapping model plans
+have agreed with each other and with the wheel for 0.5 s (that can start before the blinker goes off),
+1.5 s after the last flash at most. controlsd then ramps torque back up over 1.5 s.
 """
 from __future__ import annotations
 
@@ -11,10 +12,12 @@ import time
 
 from opendbc.car.structs import car
 from openpilot.apex import load_config
-from openpilot.apex.lateral.model_settle import MIN_SETTLE_SECONDS, ModelSettle
+from openpilot.apex.lateral.model_settle import ModelSettle
 from openpilot.common.constants import CV
 
-FALLBACK_SECONDS = 5.0
+# CarState holds the blinker on for 0.5 s past the last flash (Hyundai carstate, to bridge the flashing),
+# so 1.0 s after it reads off is 1.5 s after the driver sees the last flash
+FALLBACK_SECONDS = 1.0
 
 
 class BlinkerPauseLateral:
@@ -50,6 +53,14 @@ class BlinkerPauseLateral:
     self.release_reason = ""
     self.model_settle.reset()
 
+  def _watch_model(self, CS, model_state) -> bool | None:
+    """Feeds ModelSettle. True once the model has agreed with itself and the wheel long enough, None if it is unusable."""
+    state = dict(model_state, speed=CS.vEgo, delay=self.reengage_delay)
+    if not self.model_settle.available(**state):
+      self.model_settle.reset()
+      return None
+    return self.model_settle.update(**state)
+
   def update(self, CS: car.CarState, lane_changing: bool = False, **model_state) -> bool:
     """Returns True while lateral should stay paused. A lane change that slows below the threshold is finished first."""
     if not self.enabled:
@@ -68,7 +79,7 @@ class BlinkerPauseLateral:
       self._off_since = None
       self._last_time = None
       self.blinker_off_timer = 0.0
-      self.model_settle.reset()
+      self._watch_model(CS, model_state)  # the turn may be over before the blinker is: that agreement counts
       return True
 
     now = model_state.get("now")
@@ -78,18 +89,19 @@ class BlinkerPauseLateral:
       self.model_settle.reset()
       return True
 
-    if self._off_since is None or (self._last_time is not None and now < self._last_time):
-      self._off_since = now
+    if self._last_time is not None and now < self._last_time:
+      self._off_since = None
       self.model_settle.reset()
+    if self._off_since is None:
+      self._off_since = now
     self._last_time = now
     self.blinker_off_timer = now - self._off_since
 
-    state = dict(model_state, speed=CS.vEgo, delay=self.reengage_delay)
-    if not self.model_settle.available(**state):
-      self.model_settle.reset()
+    settled = self._watch_model(CS, model_state)
+    if settled is None:  # no usable model: stay off, the timeout does not cover that
       return True
 
-    early = self.model_settle.update(**state) and self.blinker_off_timer >= max(MIN_SETTLE_SECONDS, self.reengage_delay) - 1e-9
+    early = settled and self.blinker_off_timer >= self.reengage_delay - 1e-9
     fallback = self.blinker_off_timer >= max(FALLBACK_SECONDS, self.reengage_delay) - 1e-9
     if early or fallback:
       self._blinker_was_on = False

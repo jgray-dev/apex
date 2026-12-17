@@ -15,7 +15,7 @@
 ### Lateral Smoothing & Comfort
 - **Funnypilot 3.7.14 Lateral Filter Pipeline** (`openpilot/apex/lateral/`): zero-lag predictive `KnotFilter`, C1 monotone cubic `LatSmoother`, IMU `BumpDamper`, signed `SteeringMotionCredit` (for K5's unsigned `SAS_Speed`), graded `LatHandback` + integrator bleed, and K5 `EpsTorqueGovernor` (applied last). `torqued` continues live-learning `latAccelFactor`.
 - **Low-Speed Torque Taper (10 → 0 mph)** — linear 100% @ 10 mph → 50% @ 5 mph → 0% @ 0 mph.
-- **0.3 s Soft Engage Ramp + Funnypilot `ModelSettle` Post-Blinker Hold** — lateral pauses on blinker, stays off after blinker turns off until `ModelSettle` confirms consistent/accurate predictions (`1.0 s` of agreement, `5 s` at most), then ramps torque `0 → 100%` over `1.5 s` (`0.30 s` on a normal engage).
+- **0.3 s Soft Engage Ramp + Funnypilot `ModelSettle` Post-Blinker Hold** — lateral pauses on blinker, stays off after blinker turns off until `ModelSettle` confirms consistent/accurate predictions (`0.5 s` of agreement, which can start before the blinker goes off; `1.5 s` after the last flash at most), then ramps torque `0 → 100%` over `1.5 s` (`0.30 s` on a normal engage).
 
 ### Longitudinal, Follow Distances & Speed Limit Assist
 - **Openpilot 1.0 Native Autospeed** — untouched planner + `BrakeAssist`.
