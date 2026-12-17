@@ -19,7 +19,7 @@
 
 ### Longitudinal, Follow Distances & Speed Limit Assist
 - **Openpilot 1.0 Native Autospeed** — untouched planner + `BrakeAssist`.
-- **Funnypilot 3.7.14 Follow Distances + Realistic Stop Gap** — Aggressive `1.25 s`, Standard `1.60 s`, Relaxed `2.05 s`, `+0.35 s` low-speed cushion (`4..14 m/s`), `4.5 m` stopped gap (~1 car length, configurable via `stop_distance_m` in `/data/apex/config.json`), `relaxed jerk_factor = 2.0`.
+- **Funnypilot 3.7.14 Follow Distances + Realistic Stop Gap** — Aggressive `1.25 s`, Standard `1.60 s`, Relaxed `2.05 s`, `+0.35 s` low-speed cushion (`4..14 m/s`), 20% closer on the highway (`18..27 m/s`), `4.5 m` stopped gap (~1 car length, configurable via `stop_distance_m` in `/data/apex/config.json`), `relaxed jerk_factor = 2.0`.
 - **Fresh SET +2 mph & Retained RES Intent** (`cruise.py`).
 - **Exact Funnypilot Speed Limit Assist (SLA)** (`openpilot/apex/sla/`) — 6 s `preActive` arrow tap-to-adopt (adopts set speed unchanged, carries `%` offset across zones), predictive set-speed ramp ahead of slower/faster zones (arriving 3 s early, monotone latch, dropout grace, mid-ramp delta adjustment), coast-only pre-zone gas gate, supervised `pfeiferj/openpilot-mapd`, and offroad Wi-Fi map/model auto-updater.
 

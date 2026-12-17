@@ -11,7 +11,7 @@ import os
 from pathlib import Path
 from typing import Any
 
-APEX_VERSION = "1.0.4"
+APEX_VERSION = "1.0.5"
 
 # Core feature switches
 IGNORE_SEATBELT = True          # seatbelt unlatched never disengages or blocks
@@ -181,12 +181,14 @@ class BrakeAssist:
 
 
 # ---------------------------------------------------------------------------
-# C1: Exact Funnypilot 3.7.14 follow distances & jerk factors
+# C1: Funnypilot 3.7.14 follow distances & jerk factors, 20% closer on the highway
 #     (with realistic 4.5 m stopped gap now that BrakeAssist fixes braking)
 # ---------------------------------------------------------------------------
 FOLLOW_S = {0: 1.25, 1: 1.60, 2: 2.05}    # aggressive, standard, relaxed
 FOLLOW_LOW_SPEED_CUSHION_S = 0.35         # full below 4 m/s (~9 mph), gone by 14 m/s (~31 mph)
 FOLLOW_CUSHION_BP = (4.0, 14.0)
+FOLLOW_HIGHWAY_SCALE = 0.8                # 1.00 / 1.28 / 1.64 s: from 18 m/s (~40 mph) on, all of it at 27 m/s (~60 mph)
+FOLLOW_HIGHWAY_BP = (18.0, 27.0)
 STOP_DISTANCE_TARGET = 4.5                # ~14.8 ft (~1 car length bumper-to-bumper; stock OP 1.0 = 6.0 m)
 STOP_DISTANCE_STOCK = 6.0
 STOP_DISTANCE_MIN = 3.5
@@ -233,12 +235,14 @@ def personality_index(personality: Any) -> int:
 
 
 def follow_time(personality: Any, v_ego: float | None = None) -> float:
-  """Exact Funnypilot 3.7.14 speed-adjusted follow headway."""
+  """Funnypilot 3.7.14 speed-adjusted follow headway, shortened at highway speeds."""
   t = FOLLOW_S[personality_index(personality)]
   if v_ego is not None and math.isfinite(v_ego):
     lo, hi = FOLLOW_CUSHION_BP
     frac = min(1.0, max(0.0, (hi - v_ego) / (hi - lo)))
     t += FOLLOW_LOW_SPEED_CUSHION_S * frac
+    lo, hi = FOLLOW_HIGHWAY_BP
+    t *= 1.0 - (1.0 - FOLLOW_HIGHWAY_SCALE) * min(1.0, max(0.0, (v_ego - lo) / (hi - lo)))
   return float(t)
 
 

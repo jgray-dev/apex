@@ -77,7 +77,7 @@ def get_jerk_factor(personality=log.LongitudinalPersonality.standard):
 
 
 def get_T_FOLLOW(personality=log.LongitudinalPersonality.standard, v_ego=None):
-  if apex.ENFORCE_FOLLOW:  # apex: exact Funnypilot 3.7.14 follow distances + low-speed cushion
+  if apex.ENFORCE_FOLLOW:  # apex: Funnypilot follow distances, low-speed cushion, closer on the highway
     return apex.follow_time(personality, v_ego)
   if personality in (log.LongitudinalPersonality.relaxed, log.LongitudinalPersonality.standard):
     return 1.45

@@ -89,11 +89,16 @@ class TestApexCorePrimitives(unittest.TestCase):
       out_hard = ba.update(-3.2, a_ego=-1.0, v_ego=20.0, active=True, pedal=False, stopping=False)
     self.assertGreaterEqual(out_hard, -3.5)
 
-  def test_follow_distances_funnypilot_exact(self):
-    # Highway speeds (>= 14 m/s): exact 1.25 / 1.60 / 2.05
-    self.assertAlmostEqual(apex.follow_time(0, 25.0), 1.25)
-    self.assertAlmostEqual(apex.follow_time(1, 25.0), 1.60)
-    self.assertAlmostEqual(apex.follow_time(2, 25.0), 2.05)
+  def test_follow_distances(self):
+    # 14-18 m/s: funnypilot's exact 1.25 / 1.60 / 2.05, and 20% closer from 27 m/s on
+    for personality, t in ((0, 1.25), (1, 1.60), (2, 2.05)):
+      self.assertAlmostEqual(apex.follow_time(personality, 16.0), t)
+      self.assertAlmostEqual(apex.follow_time(personality, 22.5), t * 0.9)
+      self.assertAlmostEqual(apex.follow_time(personality, 27.0), t * 0.8)
+      self.assertAlmostEqual(apex.follow_time(personality, 40.0), t * 0.8)
+      # the gap itself never shrinks while speeding up
+      gaps = [apex.desired_follow_distance(v, personality) for v in np.arange(0.0, 45.0, 0.1)]
+      self.assertTrue(np.all(np.diff(gaps) > 0.0))
     # City speeds (<= 4 m/s): +0.35 s cushion
     self.assertAlmostEqual(apex.follow_time(0, 2.0), 1.60)
     self.assertAlmostEqual(apex.follow_time(1, 2.0), 1.95)
@@ -101,7 +106,7 @@ class TestApexCorePrimitives(unittest.TestCase):
     # Midpoint (9 m/s): +0.175 s
     self.assertAlmostEqual(apex.follow_time(1, 9.0), 1.775)
     # DynamicEnum-like object never crashes
-    self.assertAlmostEqual(apex.follow_time(_DummyEnum(2, "relaxed"), 20.0), 2.05)
+    self.assertAlmostEqual(apex.follow_time(_DummyEnum(2, "relaxed"), 16.0), 2.05)
     # Jerk factors
     self.assertEqual(apex.jerk_factor(0), 0.5)
     self.assertEqual(apex.jerk_factor(1), 1.0)
