@@ -133,8 +133,9 @@ if ! cmp -s /tmp/apex_safety_sha.$$ panda/board/obj/apex_safety.sha256; then
   exit 1
 fi
 rm -f /tmp/apex_safety_sha.$$
+ubsan_trap=0; [ -f /AGNOS ] && ubsan_trap=1  # the comma has no UBSan runtime, older host gccs have no trap flag
 if "$PY" -c "import cffi" >/dev/null 2>&1 && command -v cc >/dev/null 2>&1; then
-  (cd opendbc_repo && SAFETY_UBSAN_TRAP=1 PYTHONPATH="$PWD" "$PY" -m unittest opendbc.safety.tests.test_hyundai_mads)
+  (cd opendbc_repo && SAFETY_UBSAN_TRAP="$ubsan_trap" PYTHONPATH="$PWD" "$PY" -m unittest opendbc.safety.tests.test_hyundai_mads)
   rm -f opendbc_repo/opendbc/safety/tests/libsafety/tmp*.os
 else
   echo "    no cffi or cc here, safety tests skipped"
