@@ -55,7 +55,8 @@ Read this before modifying code or shipping a release. Every item below comes fr
 
 1. **The K5's longer lookahead (`apex.long_lookahead`) is for the planner's own target only.** Do not raise `CP.longitudinalActuatorDelay`: modeld feeds it to the driving model as an input, and no car in opendbc uses more than 0.5 s, so a larger value is outside what the model was trained on.
 2. **`BrakeRelease` may only hold braking a little longer, never add any.** Stops and launches (below 3 m/s), pedals and disengaged frames pass straight through.
-3. *Incident (`1.0.0`–`1.0.9`):* braking started late and kept building, then dropped all at once when the lead left. Brake changes need a drive log (planned vs commanded vs measured accel) before and after. The drive uploader exists so that log can be read without SSH.
+3. **A real radar can go quiet, and a quiet radar raises no error.** The K5 reads its Mando radar's points (`MANDO_RADAR`, which stock openpilot does not). `radarTracks` is only sent when a full radar frame arrives, so a silent radar used to stop it without any CAN error: radard marked radarState invalid and plannerd's outputs followed (*incident `1.1.2`:* "Communication Issue Between Processes: longitudinalPlan, radarState, driverAssistance" mid-drive). `hyundai/radar_interface.py` now falls back to empty radar data at 20 Hz after 0.2 s (camera-only leads, like a stock K5) and logs `apex radar:` on both edges. Keep that fallback.
+4. *Incident (`1.0.0`–`1.0.9`):* braking started late and kept building, then dropped all at once when the lead left. Brake changes need a drive log (planned vs commanded vs measured accel) before and after. The drive uploader exists so that log can be read without SSH.
 
 ## Drive Upload Rules
 

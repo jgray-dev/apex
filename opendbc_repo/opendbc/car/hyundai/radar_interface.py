@@ -2,11 +2,19 @@ import math
 
 from opendbc.can import CANParser
 from opendbc.car import Bus, structs
+from opendbc.car.carlog import carlog
 from opendbc.car.interfaces import RadarInterfaceBase
 from opendbc.car.hyundai.values import DBC
 
 RADAR_START_ADDR = 0x500
 RADAR_MSG_COUNT = 32
+
+# apex: card frames (100 Hz) without a complete radar frame before falling back to camera-only leads.
+# The Mando radar sends a frame every 20-50 ms. A radar that goes quiet sends no frame, so no error
+# either: without this, radarTracks just stopped, radard marked radarState invalid, and plannerd's
+# outputs followed ("Communication Issue Between Processes: longitudinalPlan, radarState, driverAssistance").
+# While quiet, publish empty radar data at 20 Hz: exactly what a K5 without radar points always does.
+RADAR_QUIET_FRAMES = 20
 
 # POC for parsing corner radars: https://github.com/commaai/openpilot/pull/24221/
 
@@ -24,6 +32,31 @@ class RadarInterface(RadarInterfaceBase):
     super().__init__(CP)
     self.rcp = None if CP.radarUnavailable else get_radar_can_parser(CP)
     self.trigger_msg = RADAR_START_ADDR + RADAR_MSG_COUNT - 1
+    self.quiet_frames = 0
+    self.quiet = False
+
+  def update(self, can_strings):
+    ret = super().update(can_strings)
+    if self.rcp is None:
+      return ret
+    if ret is not None:
+      if self.quiet:
+        carlog.warning(f"apex radar: points back after {self.quiet_frames} frames")
+      self.quiet = False
+      self.quiet_frames = 0
+      return ret
+
+    self.quiet_frames += 1
+    if self.quiet_frames < RADAR_QUIET_FRAMES:
+      return None
+    if not self.quiet:
+      carlog.error("apex radar: no radar frame for 0.2 s, using camera-only leads")
+      self.quiet = True
+      self.pts.clear()
+      self.updated_messages.clear()
+    if (self.quiet_frames - RADAR_QUIET_FRAMES) % 5 == 0:
+      return structs.RadarData()
+    return None
 
   def _update(self, rcp, updated_messages):
     ret = structs.RadarData()

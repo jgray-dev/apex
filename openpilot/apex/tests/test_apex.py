@@ -1325,5 +1325,64 @@ class TestK5AndPrebuiltArtifacts(unittest.TestCase):
     self.assertIn("DEBUG", (REPO / "panda/board/obj/version").read_text())
 
 
+class TestK5RadarQuiet(unittest.TestCase):
+  """A radar that goes quiet must not stop radarTracks (1.1.3: commIssue on longitudinalPlan, radarState, driverAssistance)."""
+
+  def _setup(self):
+    from opendbc.can import CANPacker
+    from opendbc.car import structs
+    from opendbc.car.hyundai import radar_interface as ri
+    CP = structs.CarParams(carFingerprint="KIA_K5_2021", radarUnavailable=False)
+    RI = ri.RadarInterface(CP)
+    self.assertIsNotNone(RI.rcp)
+    packer = CANPacker("hyundai_kia_mando_front_radar_generated")
+    t = [0]
+
+    def radar_frame():
+      msgs = []
+      for addr in range(ri.RADAR_START_ADDR, ri.RADAR_START_ADDR + ri.RADAR_MSG_COUNT):
+        vals = {"STATE": 3, "AZIMUTH": 0.0, "LONG_DIST": 30.0, "REL_SPEED": -1.0} if addr == ri.RADAR_START_ADDR else {"STATE": 0}
+        a, dat, _ = packer.make_can_msg(f"RADAR_TRACK_{addr:x}", 1, vals)
+        msgs.append((a, dat, 1))
+      return msgs
+
+    def step(frames):
+      t[0] += 10_000_000
+      return RI.update([(t[0], frames)])
+    return ri, RI, radar_frame, step
+
+  def test_quiet_radar_keeps_radar_tracks_at_20hz_then_recovers(self):
+    ri, RI, radar_frame, step = self._setup()
+    for i in range(100):  # radar at 20 Hz
+      out = step(radar_frame() if i % 5 == 0 else [])
+      if i % 5 == 0:
+        self.assertIsNotNone(out)
+        self.assertFalse(out.errors.canError)
+        self.assertEqual(len(out.points), 1)
+    published = []
+    for i in range(200):  # radar silent for 2 s
+      out = step([])
+      if out is not None:
+        published.append(i)
+        self.assertEqual(len(out.points), 0)
+        self.assertFalse(out.errors.canError)
+    self.assertTrue(RI.quiet)
+    self.assertLessEqual(published[0], ri.RADAR_QUIET_FRAMES)  # nothing missing for longer than 0.2 s
+    self.assertTrue(all(b - a == 5 for a, b in zip(published, published[1:], strict=False)))
+    out = step(radar_frame())  # radar back: real points again, no CAN error
+    self.assertIsNotNone(out)
+    self.assertFalse(out.errors.canError)
+    self.assertEqual(len(out.points), 1)
+    self.assertFalse(RI.quiet)
+
+  def test_normal_radar_gaps_do_not_fall_back(self):
+    _, RI, radar_frame, step = self._setup()
+    for i in range(300):  # radar at 10 Hz, slower than it ever runs
+      out = step(radar_frame() if i % 10 == 0 else [])
+      if out is not None:
+        self.assertEqual(len(out.points), 1)
+    self.assertFalse(RI.quiet)
+
+
 if __name__ == "__main__":
   unittest.main()
