@@ -250,6 +250,15 @@ pre{font-family:var(--mono);font-size:12px;white-space:pre-wrap;word-break:break
         </div>
       </div>
 
+      <h2>Drive uploads</h2>
+      <div class="card" style="display:flex;gap:12px;align-items:center;flex-wrap:wrap">
+        <div style="flex:1;min-width:200px">
+          <div class="lbl">With the car off, on Wi-Fi</div>
+          <div class="num" id="upLabel" style="margin-top:4px">—</div>
+        </div>
+        <button class="btn sm" id="bUpLink">Link</button>
+      </div>
+
       <h2>On-Device Small Model</h2>
       <div class="card" style="display:flex;gap:12px;align-items:center;flex-wrap:wrap">
         <div style="flex:1;min-width:200px">
@@ -427,6 +436,17 @@ async function loadOverview(){
     $("#fDrives").textContent = d.drives.length;
   }catch{}
   try{
+    const u = await api("/api/upload");
+    let t;
+    if(!u.linked) t = "Not linked";
+    else if(u.pending === null || u.pending === undefined) t = `Waiting for the car off and Wi-Fi. ${u.uploaded||0} uploaded since boot`;
+    else if(u.pending) t = `${u.pending} minutes of driving left to upload`;
+    else t = "Everything is uploaded";
+    if(u.error) t += `. Last error: ${u.error}`;
+    $("#upLabel").textContent = t;
+    $("#bUpLink").textContent = u.linked ? "Relink" : "Link";
+  }catch{}
+  try{
     const m = await api("/api/models");
     const cur = m.selected || "Scarab (OP 1.0 built-in)";
     $("#mLabel").textContent = m.error ? `${cur}. Last pick failed: ${m.error}` : cur;
@@ -435,6 +455,17 @@ async function loadOverview(){
     ).join("");
   }catch{}
 }
+$("#bUpLink").onclick = async () => {
+  const endpoint = prompt("Worker address (https://...)");
+  if(!endpoint) return;
+  const token = prompt("Upload token");
+  if(!token) return;
+  try{
+    await api("/api/upload", {method:"POST", headers:{"Content-Type":"application/json"}, body:JSON.stringify({endpoint, token})});
+    toast("Linked. Uploads start with the car off, on Wi-Fi.");
+    loadOverview();
+  }catch(e){ toast("Link failed: " + e.message); }
+};
 $("#bModelSave").onclick = async () => {
   try{
     const r = await api("/api/models", {method:"POST", headers:{"Content-Type":"application/json"}, body:JSON.stringify({name:$("#mSel").value})});

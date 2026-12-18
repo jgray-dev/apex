@@ -42,6 +42,7 @@ class SlaSnapshot:
   ratio: float = 0.0                # dynamic % offset ratio (-0.5..+0.5)
   req_plus: bool = False            # preActive arrow pointing UP
   req_minus: bool = False           # preActive arrow pointing DOWN
+  pre_active_left: float = 0.0      # s left to confirm while preActive
   ts: float = 0.0
 
 
@@ -87,7 +88,7 @@ def read_map_speed(max_age: float = MAP_STALE_S) -> MapSpeedSnapshot:
 
 def write_sla_state(*, state: str, v_cruise_target: float, gas_gate: bool,
                     speed_limit: float, next_limit: float, next_distance: float,
-                    ratio: float, req_plus: bool, req_minus: bool) -> None:
+                    ratio: float, req_plus: bool, req_minus: bool, pre_active_left: float = 0.0) -> None:
   _atomic_write(SLA_SHM_PATH, {
     "state": str(state),
     "v_cruise_target": float(v_cruise_target) if math.isfinite(v_cruise_target) and v_cruise_target > 0.0 else 0.0,
@@ -98,6 +99,7 @@ def write_sla_state(*, state: str, v_cruise_target: float, gas_gate: bool,
     "ratio": float(ratio) if math.isfinite(ratio) else 0.0,
     "req_plus": bool(req_plus),
     "req_minus": bool(req_minus),
+    "pre_active_left": float(pre_active_left) if math.isfinite(pre_active_left) and pre_active_left > 0.0 else 0.0,
     "ts": time.monotonic(),
   })
 
@@ -123,6 +125,7 @@ def read_sla_state(max_age: float = SLA_STALE_S) -> SlaSnapshot:
       ratio=float(d.get("ratio", 0.0)),
       req_plus=bool(d.get("req_plus", False)),
       req_minus=bool(d.get("req_minus", False)),
+      pre_active_left=max(0.0, float(d.get("pre_active_left", 0.0))),
       ts=ts,
     )
   except (OSError, ValueError, TypeError):

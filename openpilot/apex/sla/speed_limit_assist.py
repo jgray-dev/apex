@@ -1,12 +1,12 @@
 """Apex Speed Limit Assist — exact port of Funnypilot 3.7.14 SLA + SlaCruiseBridge.
 
 Exact behavior preserved:
-  - Arming: 0.5 s guard after longitudinal engage, then enters preActive (6.0 s window)
+  - Arming: 0.5 s guard after longitudinal engage, then enters preActive (2.0 s window; Funnypilot: 6.0 s)
     showing directional arrow (up if set speed < limit, down if > limit).
   - Confirm: tapping cruise button in arrow's direction adopts current set speed unchanged
     (button tap swallowed by SlaCruiseBridge) and locks dynamic % offset ratio (clamped ±50%).
     Matching limit during window activates immediately at 0%.
-  - Window expiry: outside the 6 s window, cruise taps are plain speed adjustments until
+  - Window expiry: outside the 2 s window, cruise taps are plain speed adjustments until
     next zone change or cycling longitudinal control.
   - Predictive set-speed ramp:
     * Downward into slower zone: constant-decel envelope sqrt(v1^2 + 2*a*d_eff),
@@ -35,7 +35,7 @@ ACTIVE_STATES = ("active", "adapting")
 ENABLED_STATES = ("preActive", "pending", *ACTIVE_STATES)
 
 DISABLED_GUARD_PERIOD = 0.5
-PRE_ACTIVE_WINDOW = 6.0
+PRE_ACTIVE_WINDOW = 2.0  # s: short on purpose, a driver who wants SLA confirms right away
 LIMIT_SPEED_OFFSET_TH = -1.0
 V_CRUISE_UNSET = 255.0
 RATIO_LIMIT = 0.5
@@ -477,6 +477,7 @@ class SpeedLimitAssist:
         ratio=self._ratio,
         req_plus=req_plus,
         req_minus=req_minus,
+        pre_active_left=self.pre_active_timer * DT_MDL if self.state == "preActive" else 0.0,
       )
     return self.output_v_target
 

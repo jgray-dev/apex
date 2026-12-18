@@ -38,6 +38,11 @@ hooks=(
   "openpilot/selfdrive/controls/controlsd.py:apex_brake"
   "openpilot/selfdrive/controls/controlsd.py:blinker_pause"
   "openpilot/selfdrive/controls/controlsd.py:knot_filter"
+  "openpilot/selfdrive/controls/controlsd.py:apex_brake_release"
+  "openpilot/selfdrive/controls/lib/longitudinal_planner.py:apex.long_lookahead"
+  "openpilot/system/manager/process_config.py:apex_drive_upload"
+  "openpilot/system/loggerd/deleter.py:awaiting_upload"
+  "openpilot/selfdrive/selfdrived/selfdrived.py:apex_drive_upload"
   "openpilot/selfdrive/controls/lib/desire_helper.py:AutoLaneChange"
   "openpilot/selfdrive/modeld/modeld.py:has_blindspot_monitor"
   "opendbc_repo/opendbc/car/hyundai/carcontroller.py:lat_hud = CC.latActive"
@@ -121,7 +126,7 @@ for m in ("system.manager.manager", "system.manager.process_config", "selfdrive.
           "selfdrive.controls.controlsd", "selfdrive.controls.plannerd", "selfdrive.car.card", "selfdrive.modeld.modeld",
           "selfdrive.pandad.pandad", "selfdrive.monitoring.dmonitoringd", "selfdrive.ui.ui", "selfdrive.ui.soundd", "system.loggerd.deleter",
           "system.loggerd.uploader", "system.hardware.hardwared", "apex.mads", "apex.lane_change", "apex.dm_stub", "apex.models_ui", "apex.hud",
-          "apex.web.webserver", "apex.sla.mapd_manager", "apex.sla.auto_updater", "apex.jetlink.adapter", "apex.jetlink.upgrade"):
+          "apex.web.webserver", "apex.drive_upload", "apex.sla.mapd_manager", "apex.sla.auto_updater", "apex.jetlink.adapter", "apex.jetlink.upgrade"):
   importlib.import_module("openpilot." + m)
 print("    all imports ok")
 PYIMPORT

@@ -11,7 +11,7 @@ import os
 from pathlib import Path
 from typing import Any
 
-APEX_VERSION = "1.0.9"
+APEX_VERSION = "1.1.0"
 
 # Core feature switches
 IGNORE_SEATBELT = True          # seatbelt unlatched never disengages or blocks
@@ -135,13 +135,51 @@ class TorqueRamp:
 BRAKE_ASSIST_START = -0.3     # m/s^2: only assist real braking requests
 BRAKE_ASSIST_KI = 3.0         # 1/s: integral make-up rate
 BRAKE_ASSIST_KP = 0.0         # no instant term: only lasting shortfall is made up
-BRAKE_ASSIST_MAX = 1.0        # m/s^2 max extra braking command
+BRAKE_ASSIST_MAX = 0.6        # m/s^2 max extra braking command (1.0 until 1.1.0: it piled on late in a stop)
 BRAKE_ASSIST_RATE = 3.0       # m/s^3 max boost growth rate
-BRAKE_ASSIST_RELEASE = 4.0    # m/s^3 boost release rate when target eases
+BRAKE_ASSIST_RELEASE = 1.5    # m/s^3 boost release rate when target eases (4.0 until 1.1.0: braking dropped all at once)
 BRAKE_ASSIST_DEADBAND = 0.1   # m/s^2 shortfall deadband
 BRAKE_LAG_S = 0.30            # s hydraulic/ECU dead-time
 BRAKE_TAU_S = 0.30            # s settling time constant
 BRAKE_BUILD_RATE = 0.8        # m/s^3 K5 hydraulic build rate
+
+
+# The planner picks its target this far ahead in the plan to cover the actuator lag. Stock assumes 0.5 s for
+# every Hyundai/Kia; the K5's brakes only start ~0.3 s after a request (fitted on the 11/26-11/28 drives), so
+# braking began late, the gap closed, and each correction had to be harder than the last.
+# Only the planner's own (MPC) target uses this: the driving model keeps the 0.5 s it was built for.
+K5_LONG_LOOKAHEAD_S = 0.8
+K5_FINGERPRINTS = ("KIA_K5_2021",)
+
+# Braking may ease off at most this fast while moving, so a lead that pulls away or changes lanes
+# doesn't drop the brakes all at once. Below the speed, stops and launches are left alone.
+BRAKE_RELEASE_JERK = 1.5      # m/s^3
+BRAKE_RELEASE_MIN_SPEED = 3.0  # m/s (~7 mph)
+
+
+def long_lookahead(CP) -> float:
+  """Seconds ahead in the plan the longitudinal planner takes its target from."""
+  stock = float(getattr(CP, "longitudinalActuatorDelay", 0.5))
+  if str(getattr(CP, "carFingerprint", "")) in K5_FINGERPRINTS:
+    return max(stock, K5_LONG_LOOKAHEAD_S)
+  return stock
+
+
+class BrakeRelease:
+  """Limits how fast the braking command eases off. It never adds braking: it only holds what was asked a moment ago."""
+
+  def __init__(self, dt: float, jerk: float = BRAKE_RELEASE_JERK):
+    self.step = jerk * dt
+    self.last: float | None = None
+
+  def update(self, accel: float, active: bool, v_ego: float, pedal: bool) -> float:
+    if not active or pedal or not math.isfinite(accel) or not math.isfinite(v_ego):
+      self.last = None
+      return accel
+    if self.last is not None and self.last < 0.0 and accel > self.last and v_ego >= BRAKE_RELEASE_MIN_SPEED:
+      accel = min(accel, self.last + self.step)
+    self.last = accel
+    return accel
 
 
 class BrakeAssist:

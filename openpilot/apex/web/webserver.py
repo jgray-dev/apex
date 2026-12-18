@@ -629,6 +629,22 @@ async def _handle_client(reader: asyncio.StreamReader, writer: asyncio.StreamWri
         await _send_json(writer, save_config(updates))
       return
 
+    if path == "/api/upload":
+      from openpilot.apex import drive_upload
+      if method == "GET":  # status only: the token never leaves the device
+        st = drive_upload.read_status()
+        await _send_json(writer, {"linked": drive_upload.linked(), "pending": st.get("pending"),
+                                  "uploaded": st.get("uploaded", 0), "error": st.get("error", "")})
+      elif method == "POST":
+        data = json.loads(body.decode("utf-8") or "{}")
+        try:
+          drive_upload.save_config(str(data.get("endpoint", "")).strip(), str(data.get("token", "")).strip())
+        except (ValueError, OSError) as e:
+          await _send_json(writer, {"ok": False, "error": str(e)}, 400)
+          return
+        await _send_json(writer, {"ok": True})
+      return
+
     if path == "/api/branches" and method == "GET":
       await _send_json(writer, await loop.run_in_executor(_WORKER, _list_branches))
       return

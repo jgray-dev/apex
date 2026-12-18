@@ -101,6 +101,7 @@ procs = [
   PythonProcess("apex_mapd", "openpilot.apex.sla.mapd_manager", always_run, enabled=not PC),
   PythonProcess("apex_auto_updater", "openpilot.apex.sla.auto_updater", only_offroad, enabled=not PC),
   PythonProcess("apex_web", "openpilot.apex.web.webserver", always_run),
+  PythonProcess("apex_drive_upload", "openpilot.apex.drive_upload", always_run, enabled=not PC),  # idles unless offroad on Wi-Fi
 
   PythonProcess("sensord", "openpilot.system.sensord.sensord", only_onroad, enabled=not PC),
   PythonProcess("ui", "openpilot.selfdrive.ui.ui", always_run),

@@ -2,6 +2,7 @@
 import os
 import shutil
 import threading
+from openpilot.apex import drive_upload
 from openpilot.apex.web import drive_retention
 from openpilot.common.hardware.hw import Paths
 from openpilot.common.swaglog import cloudlog
@@ -74,6 +75,7 @@ def deleter_step() -> tuple[bool, str | None]:
   if not out_of_space:
     try:
       expired = drive_retention.expired_routes(log_root, dirs, time.time()) - saved_copy
+      expired -= drive_upload.awaiting_upload(log_root, dirs, expired)  # apex: wait for the upload, up to 30 days
     except Exception:
       expired = set()
     if not expired:

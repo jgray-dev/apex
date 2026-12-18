@@ -57,6 +57,7 @@ class Controls:
     self.blinker_pause = BlinkerPauseLateral()
     self.apex_ramp = apex.TorqueRamp(DT_CTRL, ramp_s=apex.SOFT_ENGAGE_RAMP_S)
     self.apex_brake = apex.BrakeAssist(DT_CTRL)
+    self.apex_brake_release = apex.BrakeRelease(DT_CTRL)
     self.lat_armed = False  # steering is turned on, though it may be paused right now
 
     self.pose_calibrator = PoseCalibrator()
@@ -163,6 +164,9 @@ class Controls:
         bool(CS.gasPressed or CS.brakePressed),
         self.LoC.long_control_state == car.CarControl.Actuators.LongControlState.stopping,
       ))
+    # apex: ease off the brakes gradually instead of dropping them when the lead pulls away
+    actuators.accel = float(self.apex_brake_release.update(actuators.accel, bool(CC.longActive), CS.vEgo,
+                                                           bool(CS.gasPressed or CS.brakePressed)))
 
     # Steering PID loop and lateral MPC
     # Reset desired curvature to current to avoid violating the limits on engage

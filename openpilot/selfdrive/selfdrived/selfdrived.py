@@ -405,7 +405,7 @@ class SelfdriveD:
     if self.big_model_active and big_failed:
       self.events.add(EventName.bigModelFailed)
 
-    _apex_ignored = {"apex_web", "apex_mapd", "apex_auto_updater", "jetlinkd"}  # apex: non-critical daemons never block engagement
+    _apex_ignored = {"apex_web", "apex_mapd", "apex_auto_updater", "apex_drive_upload", "jetlinkd"}  # apex: non-critical daemons never block engagement
     not_running = {p.name for p in self.sm['managerState'].processes if not p.running and p.shouldBeRunning and p.name not in _apex_ignored}
     if self.sm.recv_frame['managerState'] and len(not_running):
       if not_running != self.not_running_prev:

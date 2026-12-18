@@ -68,12 +68,12 @@ class TestApexCorePrimitives(unittest.TestCase):
     self.assertAlmostEqual(out, -1.5, places=3)
     self.assertAlmostEqual(ba.boost, 0.0, places=3)
 
-    # Sustained 50% shortfall (-2.0 asked, -1.0 delivered) -> boost builds smoothly, capped at -1.0 extra
+    # Sustained 50% shortfall (-2.0 asked, -1.0 delivered) -> boost builds smoothly, capped at -0.6 extra
     for _ in range(300):
       out = ba.update(-2.0, a_ego=-1.0, v_ego=20.0, active=True, pedal=False, stopping=False)
-    self.assertLess(out, -2.8)
-    self.assertGreaterEqual(out, -3.001)
-    self.assertGreaterEqual(ba.boost, -1.001)
+    self.assertLess(out, -2.5)
+    self.assertGreaterEqual(out, -2.601)
+    self.assertGreaterEqual(ba.boost, -0.601)
 
     # Low-speed fade below 3.0 m/s keeps final stops smooth
     out_slow = ba.update(-2.0, a_ego=-1.0, v_ego=0.5, active=True, pedal=False, stopping=False)
@@ -737,6 +737,20 @@ class TestSpeedLimitAssist(unittest.TestCase):
     self.assertLess(sla.v_cruise_target, 50.0 * 0.44704 - 0.6)
     self.assertTrue(sla.gas_gate_active)
 
+  def test_preactive_window_is_two_seconds(self):
+    from openpilot.apex.sla.shm import MapSpeedSnapshot
+    from openpilot.apex.sla.speed_limit_assist import SpeedLimitAssist
+    sla = SpeedLimitAssist(is_metric=False)
+    sla.enabled = True
+    snap = MapSpeedSnapshot(valid=True, speed_limit=45.0 * 0.44704, next_speed_limit=0.0, next_distance=0.0, ts=time.monotonic())
+    states = []
+    for _ in range(60):  # 3 s at 20 Hz
+      sla.update(long_enabled=True, v_ego=22.0, a_ego=0.0, v_cruise_kph=50.0 * 1.60934, is_metric=False, map_snap=snap, publish=False)
+      states.append(sla.state)
+    first = states.index("preActive")
+    self.assertEqual(states.count("preActive"), 40)
+    self.assertEqual(states[first + 40], "inactive")
+
   def test_sla_button_ring_no_lost_taps_and_long_press(self):
     from opendbc.car.structs import car
     from openpilot.apex.sla import shm as sla_shm
@@ -775,7 +789,181 @@ class TestSpeedLimitAssist(unittest.TestCase):
         self.assertEqual(v, 90.0)  # never snapped back during 1.2s hold!
 
 
+class TestBraking(unittest.TestCase):
+  def test_k5_plans_further_ahead(self):
+    k5 = types.SimpleNamespace(carFingerprint="KIA_K5_2021", longitudinalActuatorDelay=0.5)
+    other = types.SimpleNamespace(carFingerprint="HYUNDAI_SONATA", longitudinalActuatorDelay=0.5)
+    self.assertEqual(apex.long_lookahead(k5), 0.8)
+    self.assertEqual(apex.long_lookahead(other), 0.5)
+
+  def test_brakes_ease_off_instead_of_dropping(self):
+    br = apex.BrakeRelease(0.01)
+    self.assertEqual(br.update(-2.0, True, 20.0, False), -2.0)
+    out = [br.update(1.0, True, 20.0, False) for _ in range(150)]
+    self.assertAlmostEqual(out[49], -2.0 + 0.75, places=6)   # 0.5 s later: 1.5 m/s^3
+    self.assertTrue(all(b >= a for a, b in zip(out, out[1:], strict=False)))
+    self.assertEqual(out[-1], 1.0)                            # back to what was asked once out of the brakes
+
+  def test_brake_release_never_adds_braking_or_touches_stops(self):
+    br = apex.BrakeRelease(0.01)
+    br.update(-2.0, True, 20.0, False)
+    self.assertEqual(br.update(-3.0, True, 20.0, False), -3.0)  # more braking passes straight through
+    self.assertEqual(br.update(0.5, True, 2.0, False), 0.5)     # slow: stops and launches are left alone
+    br.update(-2.0, True, 20.0, False)
+    self.assertEqual(br.update(0.5, True, 20.0, True), 0.5)     # pedal
+    br.update(-2.0, True, 20.0, False)
+    self.assertEqual(br.update(0.5, False, 20.0, False), 0.5)   # not engaged
+
+  def test_brake_assist_lets_go_gently(self):
+    self.assertLessEqual(apex.BRAKE_ASSIST_MAX, 0.6)
+    self.assertLessEqual(apex.BRAKE_ASSIST_RELEASE, 1.5)
+
+
+class TestDriveUpload(unittest.TestCase):
+  def _segment(self, root, name, age=120.0):
+    d = Path(root) / name
+    d.mkdir()
+    for f, size in (("rlog.zst", 100), ("qlog.zst", 10), ("dcamera.hevc", 50), ("fcamera.hevc", 500)):
+      (d / f).write_bytes(os.urandom(size))
+    t = time.time() - age
+    for p in [d, *d.iterdir()]:
+      os.utime(p, (t, t))
+    return d
+
+  def setUp(self):
+    from openpilot.apex import drive_upload as du
+    self.du = du
+    self.marks = set()
+    self._p = [mock.patch.object(du, "is_uploaded", lambda p: p in self.marks),
+               mock.patch.object(du, "mark_uploaded", lambda p: self.marks.add(p))]
+    for p in self._p:
+      p.start()
+
+  def tearDown(self):
+    for p in self._p:
+      p.stop()
+
+  def test_finished_segments_only_and_never_the_cabin(self):
+    du = self.du
+    with tempfile.TemporaryDirectory() as root:
+      self._segment(root, "000001a3--abcdef0123--0")
+      self._segment(root, "000001a3--abcdef0123--1", age=5.0)  # still being written
+      locked = self._segment(root, "000001a3--abcdef0123--2")
+      (locked / "rlog.lock").write_text("")
+      todo = du.pending_segments(root)
+      self.assertEqual([(r, n) for r, n, _ in todo], [("000001a3--abcdef0123", 0)])
+      files = du.segment_files(todo[0][2])
+      self.assertEqual(files, ["rlog.zst", "qlog.zst"])
+      self.assertIn("fcamera.hevc", du.segment_files(todo[0][2], video=True))
+      self.assertNotIn("dcamera.hevc", du.segment_files(todo[0][2], video=True))
+
+  def test_upload_protocol_and_mark(self):
+    du = self.du
+    calls = []
+
+    class Resp:
+      status_code = 200
+      def raise_for_status(self):
+        pass
+      def json(self):
+        return {"ok": True}
+
+    class Session:
+      headers: dict = {}
+      def request(self, method, url, **kw):
+        calls.append((method, url.split("/segments/")[1], kw.get("json"), len(kw.get("data") or b"")))
+        return Resp()
+
+    with tempfile.TemporaryDirectory() as root:
+      seg = self._segment(root, "000001a3--abcdef0123--0")
+      cfg = {"endpoint": "https://drives.example.test", "token": "t"}
+      self.assertTrue(du.upload_segment("000001a3--abcdef0123", 0, str(seg), cfg, {"commit": "", "version": "x"}, session=Session()))
+      self.assertEqual(calls[0][0], "PUT")
+      self.assertEqual([a["name"] for a in calls[0][2]["artifacts"]], ["rlog.zst", "qlog.zst"])
+      self.assertEqual([(m, u, n) for m, u, _, n in calls[1:]],
+                       [("PUT", "000001a3--abcdef0123/0/files/rlog.zst/0", 100), ("PUT", "000001a3--abcdef0123/0/files/qlog.zst/0", 10),
+                        ("POST", "000001a3--abcdef0123/0/complete", 0)])
+      self.assertIn(str(seg), self.marks)
+
+  def test_waits_for_car_off_and_wifi(self):
+    du = self.du
+    with tempfile.TemporaryDirectory() as root, tempfile.TemporaryDirectory() as cfgdir:
+      self._segment(root, "000001a3--abcdef0123--0")
+      cfg = Path(cfgdir) / "cloud.json"
+      uploads = []
+      gate_open = [False]
+      up = du.Uploader(root, lambda: gate_open[0], {}, upload=lambda *a, **k: uploads.append(a) or True,
+                       config_paths=(cfg,), status_path=Path(cfgdir) / "status.json", settings=lambda: {})
+      self.assertEqual(up.step(), du.IDLE_S)  # not linked
+      self.assertFalse(du.read_status(Path(cfgdir) / "status.json")["linked"])
+      du.save_config("https://drives.example.test", "secret", cfg)
+      self.assertEqual(oct(cfg.stat().st_mode & 0o777), "0o600")
+      up.step()
+      self.assertEqual(uploads, [])            # car on or no Wi-Fi
+      gate_open[0] = True
+      self.assertEqual(up.step(), 0.0)
+      self.assertEqual(len(uploads), 1)
+      self.assertNotIn("secret", (Path(cfgdir) / "status.json").read_text())
+
+  def test_expiry_waits_for_upload_only_when_linked(self):
+    du = self.du
+    with tempfile.TemporaryDirectory() as root:
+      self._segment(root, "000001a3--abcdef0123--0")
+      dirs = ["000001a3--abcdef0123--0"]
+      with mock.patch.object(du, "linked", lambda: False):
+        self.assertEqual(du.awaiting_upload(root, dirs, {"000001a3--abcdef0123"}), set())
+      with mock.patch.object(du, "linked", lambda: True):
+        self.assertEqual(du.awaiting_upload(root, dirs, {"000001a3--abcdef0123"}), {"000001a3--abcdef0123"})
+        self.marks.add(os.path.join(root, dirs[0]))
+        self.assertEqual(du.awaiting_upload(root, dirs, {"000001a3--abcdef0123"}), set())
+
+
 class TestHudAndAlerts(unittest.TestCase):
+  def _fake_ui(self, log):
+    fake_rl = types.SimpleNamespace(
+      Color=lambda *a: a, Vector2=lambda x, y: (x, y),
+      Rectangle=lambda x, y, w, h: types.SimpleNamespace(x=x, y=y, width=w, height=h),
+      WHITE=(255, 255, 255, 255),
+      **{n: (lambda n: lambda *a: log.append((n, a)))(n) for n in (
+        "draw_rectangle_rounded", "draw_rectangle_rounded_lines_ex", "draw_circle_v", "draw_ring",
+        "draw_triangle_fan", "draw_rectangle", "draw_text_ex")},
+    )
+    fake_app = types.SimpleNamespace(FontWeight=types.SimpleNamespace(BOLD=1, SEMI_BOLD=2),
+                                     gui_app=types.SimpleNamespace(font=lambda w: None))
+    fake_tm = types.SimpleNamespace(measure_text_cached=lambda f, t, s: types.SimpleNamespace(x=len(t) * s * 0.5, y=s))
+    return {"raylib_nb": fake_rl, "openpilot.system.ui.lib.application": fake_app, "openpilot.system.ui.lib.text_measure": fake_tm}
+
+  def test_speed_limit_sign_states(self):
+    from openpilot.apex.sla.shm import SlaSnapshot
+    log = []
+    sys.modules.pop("openpilot.apex.hud.widgets", None)
+    with mock.patch.dict(sys.modules, self._fake_ui(log)):
+      from openpilot.apex.hud import widgets
+      ov = widgets.ApexHudOverlays()
+      rect = types.SimpleNamespace(x=0, y=0, width=2160, height=1080)
+      mph = 0.44704
+
+      def draw(snap, now=100.0):
+        log.clear()
+        with mock.patch.object(widgets, "read_sla_state", lambda: snap):
+          ov._sla_t = -1.0
+          ov._draw_sla_sign(rect, False, now)
+        return [a[1] for n, a in log if n == "draw_text_ex"]
+
+      texts = draw(SlaSnapshot(valid=True, state="inactive", speed_limit=45 * mph, next_limit=30 * mph, next_distance=180.0))
+      self.assertEqual(texts[:3], ["SPEED", "LIMIT", "45"])   # labelled, like the real sign
+      self.assertIn("30", texts)                              # next limit inside the sign
+      self.assertIn("600 ft", texts)
+      self.assertNotIn("SLA", texts)
+      self.assertIn("SLA?", draw(SlaSnapshot(valid=True, state="preActive", speed_limit=45 * mph, req_minus=True, pre_active_left=1.0)))
+      on = draw(SlaSnapshot(valid=True, state="active", speed_limit=45 * mph, ratio=0.11), now=200.0)
+      self.assertIn("SLA", on)
+      self.assertIn("+11%", on)
+      self.assertEqual(draw(SlaSnapshot(valid=False)), [])
+      self.assertEqual(widgets.format_distance(1700.0, False), "1.1 mi")
+      self.assertEqual(widgets.format_distance(20.0, False), "Near")
+    sys.modules.pop("openpilot.apex.hud.widgets", None)
+
   def test_follow_line_geometry_and_tint(self):
     # Test pure functions without requiring a display context
     fake_rl = types.SimpleNamespace(Color=lambda *a: a, Vector2=lambda *a: a, Rectangle=lambda *a: a)

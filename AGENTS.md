@@ -51,6 +51,17 @@ Read this before modifying code or shipping a release. Every item below comes fr
 1. **Automatic lane changes (`openpilot/apex/lane_change.py`) need the car's blind spot sensors and a blinker that came on while steering.** Keep both conditions: without sensors the blind spot always reads clear, and a blinker that was already on is no request.
 2. **`blinker_min_speed_mph` (60) decides what the blinker means:** below it steering pauses for a turn, above it the car changes lanes. Lowering it makes a signal for a turn start a lane change at those speeds.
 
+## Longitudinal Rules
+
+1. **The K5's longer lookahead (`apex.long_lookahead`) is for the planner's own target only.** Do not raise `CP.longitudinalActuatorDelay`: modeld feeds it to the driving model as an input, and no car in opendbc uses more than 0.5 s, so a larger value is outside what the model was trained on.
+2. **`BrakeRelease` may only hold braking a little longer, never add any.** Stops and launches (below 3 m/s), pedals and disengaged frames pass straight through.
+3. *Incident (`1.0.0`–`1.0.9`):* braking started late and kept building, then dropped all at once when the lead left. Brake changes need a drive log (planned vs commanded vs measured accel) before and after. The drive uploader exists so that log can be read without SSH.
+
+## Drive Upload Rules
+
+1. **The Worker address and token never go in git: the repo is public.** They live in `/data/apex/drives_cloud.json` (mode 600, set from the Web UI or over SSH) or Funnypilot's `/data/funnypilot_harvest/cloud.json`. The Web UI only ever returns status.
+2. **`apex_drive_upload` holds no messaging subscription, runs only with `IsOffroad` on unmetered Wi-Fi, and is in selfdrived's ignored processes.** Never gate driving on it. Free-space pressure always deletes; only the 7-day expiry waits for uploads (30 days at most).
+
 ## Driving Model Rules
 
 1. **OP 1.0's model has its own steering output, and it does not match its plan.**
