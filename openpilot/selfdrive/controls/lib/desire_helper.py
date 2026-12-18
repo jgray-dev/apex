@@ -14,7 +14,8 @@ LANE_CHANGE_START_TIME = 0.5
 class DesireHelper:
   def __init__(self, auto_lane_change=False):
     self.auto = AutoLaneChange(auto_lane_change)  # apex: the blinker alone starts a lane change
-    self.auto_fallback = Fallback("automatic lane change")  # apex: broken -> stock, a nudge of the wheel starts it
+    # apex: broken -> stock (a nudge of the wheel starts it); when it comes back, nothing pending carries over
+    self.auto_fallback = Fallback("automatic lane change", on_resume=self.auto.stop)
     self.prev_blinker = False
     self.lane_change_state = LaneChangeState.off
     self.lane_change_direction = LaneChangeDirection.none

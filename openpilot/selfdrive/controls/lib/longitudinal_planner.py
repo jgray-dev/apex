@@ -5,6 +5,7 @@ from openpilot import apex
 from openpilot.apex.brake_light_shm import FollowPublisher
 from openpilot.apex.fallback import Fallback
 from openpilot.apex.sla import SpeedLimitAssist
+from openpilot.apex.sla.shm import drain_sla_buttons
 import openpilot.cereal.messaging as messaging
 from opendbc.car.interfaces import ACCEL_MIN, ACCEL_MAX
 from openpilot.common.constants import CV
@@ -47,8 +48,8 @@ class LongitudinalPlanner:
     self._apex_sla = SpeedLimitAssist() if apex.SLA_ENABLED else None  # apex: Funnypilot exact SLA
     self._is_metric = False
     self._apex_cluster = apex.ClusterSpeed(dt)  # apex: hold the speed the dash shows
-    # apex: keep the peace, an add-on that fails drops to stock openpilot for the rest of the drive (apex/fallback.py)
-    self._apex_fb_sla = Fallback("speed limit assist")
+    # apex: keep the peace, an add-on that fails drops to stock openpilot and comes back once it runs again (apex/fallback.py)
+    self._apex_fb_sla = Fallback("speed limit assist", on_resume=self._apex_restart_sla)
     self._apex_fb_dash = Fallback("dash speed match")
     self._apex_fb_follow = Fallback("follow distance HUD")
 
@@ -71,9 +72,9 @@ class LongitudinalPlanner:
     cluster_ratio = self._apex_fb_dash.run(self._apex_cluster.update, v_ego, sm['carState'].vEgoCluster, fallback=1.0)
     # apex: Funnypilot exact Speed Limit Assist (predictive ramp + pre-zone coast-only gas gate)
     sla_gas_gate = False
-    if self._apex_sla is not None and not self._apex_fb_sla.tripped:
+    if self._apex_sla is not None:
       sla_target = self._apex_fb_sla.run(
-        self._apex_sla.update,
+        lambda **kw: self._apex_sla.update(**kw),  # looked up per call: a retry may have replaced the SLA
         long_enabled=bool(sm['selfdriveState'].enabled and self.CP.openpilotLongitudinalControl),
         v_ego=v_ego,
         a_ego=sm['carState'].aEgo,
@@ -158,6 +159,13 @@ class LongitudinalPlanner:
     self.v_desired_filter.x = self.v_desired_filter.x + self.dt * (self.output_a_target + a_prev) / 2.0
     # apex: publish held follow distance + lead distance for 3D road-projected follow guide bar
     self._apex_fb_follow.run(self._apex_publish_follow, sm, personality, v_ego)
+
+  def _apex_restart_sla(self):
+    # back from a fallback: a fresh SLA, which asks again before it takes the set speed (never on its own),
+    # and doesn't replay button presses from while it was down
+    sla = SpeedLimitAssist()
+    sla._btn_ring_seq, _ = drain_sla_buttons(0)
+    self._apex_sla = sla
 
   def _apex_publish_follow(self, sm, personality, v_ego):
     lead_one = sm['radarState'].leadOne

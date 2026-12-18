@@ -253,7 +253,7 @@ pre{font-family:var(--mono);font-size:12px;white-space:pre-wrap;word-break:break
       <div id="fbWrap" hidden>
         <h2>Ran stock instead</h2>
         <div class="card">
-          <div class="lbl">These Apex features failed and turned themselves off for the rest of that drive</div>
+          <div class="lbl">Failed in the last 24 h: stock openpilot covered until it ran again</div>
           <div id="fbList" style="margin-top:6px;font-size:13px"></div>
         </div>
       </div>
@@ -460,8 +460,10 @@ async function loadOverview(){
     list.replaceChildren();
     for(const x of f.fallbacks || []){
       const row = document.createElement("div");
-      const when = new Date(x.t * 1000).toLocaleTimeString([], {hour:"numeric", minute:"2-digit"});
-      row.textContent = `${when}  ${x.name}: ${x.error}`;
+      const hm = t => new Date(t * 1000).toLocaleTimeString([], {hour:"numeric", minute:"2-digit"});
+      const times = x.count > 1 ? ` (${x.count} times)` : "";
+      const now = x.back ? `back at ${hm(x.back_t)}` : "stock for now, trying again";
+      row.textContent = `${hm(x.t)}  ${x.name}${times}: ${x.error}. ${now}`;
       list.appendChild(row);
     }
     $("#fbWrap").hidden = !(f.fallbacks || []).length;

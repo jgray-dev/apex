@@ -14,6 +14,9 @@ from opendbc.car.structs import car
 from openpilot.common.basedir import BASEDIR
 from openpilot.common.params import Params
 from openpilot.common.swaglog import cloudlog
+from openpilot.apex.revive import ENV_FLAG as _APEX_REVIVED, Reviver
+
+_apex_reviver = Reviver()  # apex: start crashed processes again (apex/revive.py)
 
 
 def launcher(proc: str, name: str) -> None:
@@ -230,6 +233,18 @@ def ensure_running(procs: ValuesView[ManagerProcess], started: bool, params: Par
       p.stop(block=False)
 
   for p in running:
-    p.start()
+    revived = False
+    try:
+      revived = _apex_reviver.check(p)
+    except Exception:
+      cloudlog.exception("apex revive check failed")  # never let it stop the manager loop
+    if revived:
+      os.environ[_APEX_REVIVED] = "1"  # inherited by the forked child
+      try:
+        p.start()
+      finally:
+        os.environ.pop(_APEX_REVIVED, None)
+    else:
+      p.start()
 
   return running

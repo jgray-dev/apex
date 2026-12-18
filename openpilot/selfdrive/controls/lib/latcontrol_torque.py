@@ -64,13 +64,22 @@ class LatControlTorque(LatControl):
     self._handback = LatHandback(self.dt)
     self._eps_governor = EpsTorqueGovernor(self.dt)
     self._override_scale = 1.0
-    self.apex_filters = apex.LATERAL_FILTERS_ENABLED
-    self._apex_fallback = Fallback("steering filters (torque controller)")
+    self._apex_filters_on = apex.LATERAL_FILTERS_ENABLED
+    self.apex_filters = self._apex_filters_on  # the filters run this frame
+    self._apex_fallback = Fallback("steering filters (torque controller)", on_resume=self._apex_reset_filters)
+
+  def _apex_reset_filters(self):
+    # back from a fallback: the filters start neutral, from where the stock controller is
+    self._bump_damper.reset()
+    self._motion_credit.reset()
+    self._handback.reset()
+    self._eps_governor.reset()
+    self._override_scale = 1.0
 
   def reset(self):
     super().reset()
     self.pid.reset()
-    if self.apex_filters:
+    if self._apex_filters_on:
       self._motion_credit.reset()
 
   def update_torque_parameters(self, latAccelFactor, latAccelOffset, friction):
@@ -92,15 +101,17 @@ class LatControlTorque(LatControl):
     self.lat_accel_request_buffer.append(future_desired_lateral_accel)
     args = (pid_log, now, active, CS, VM, params, steer_limited_by_safety, curvature_limited, lat_delay, calibrated_pose,
             measured_curvature, future_desired_lateral_accel)
+    self.apex_filters = self._apex_filters_on and self._apex_fallback.ready()
     if not self.apex_filters:
       return self._update(*args)
     try:
       out = self._update(*args)
       if not math.isfinite(out[0]):
         raise ValueError(f"non-finite steering torque {out[0]}")
+      self._apex_fallback.ok()
       return out
     except Exception as e:
-      # apex: keep the peace, a failing filter hands steering to the stock torque controller for the rest of the drive
+      # apex: keep the peace, a failing filter hands steering to the stock torque controller until it runs again
       self.apex_filters = False
       self._apex_fallback.trip(e)
       pid_log = log.ControlsState.LateralTorqueState.new_message()

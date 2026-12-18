@@ -11,7 +11,7 @@ import os
 from pathlib import Path
 from typing import Any
 
-APEX_VERSION = "1.1.4"
+APEX_VERSION = "1.1.5"
 
 # Core feature switches
 IGNORE_SEATBELT = True          # seatbelt unlatched never disengages or blocks
@@ -207,6 +207,9 @@ class BrakeRelease:
   def __init__(self, dt: float, jerk: float = BRAKE_RELEASE_JERK):
     self.step = jerk * dt
     self.last: float | None = None
+
+  def reset(self) -> None:
+    self.last = None
 
   def update(self, accel: float, active: bool, v_ego: float, pedal: bool) -> float:
     if not active or pedal or not math.isfinite(accel) or not math.isfinite(v_ego):

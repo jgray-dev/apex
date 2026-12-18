@@ -323,7 +323,8 @@ def main(demo=False):
     loader.start()
     loader.join(BIG_MODEL_TIMEOUT)
     model = big_model
-    if model is None and not params.get_bool("ChestnutRetry"):
+    # apex: a revived modeld (apex/revive.py) never asks for an onroad cycle, that would restart every process mid-drive
+    if model is None and not params.get_bool("ChestnutRetry") and not os.environ.get("APEX_REVIVED"):
       # a crank can cut the chestnut power during the load, retry once with an onroad cycle
       cloudlog.error("big model load failed, cycling onroad to retry")
       params.put_bool("ChestnutRetry", True)

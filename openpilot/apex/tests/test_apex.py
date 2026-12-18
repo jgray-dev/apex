@@ -1387,27 +1387,47 @@ class TestK5RadarQuiet(unittest.TestCase):
 class TestKeepThePeace(unittest.TestCase):
   """1.1.4: an Apex add-on that fails falls back to stock openpilot for the drive, it never takes a driving process down."""
 
-  def test_fallback_trips_once_and_returns_stock(self):
+  def test_fallback_waits_then_comes_back_smoothly(self):
     from openpilot.apex import fallback as fb
     with tempfile.TemporaryDirectory() as td:
       path = Path(td) / "fallbacks.json"
-      calls = []
+      t = [100.0]
+      broken = [True]
+      calls, resumes = [], []
 
-      def broken(x):
+      def feature(x):
         calls.append(x)
-        raise ZeroDivisionError("boom")
+        if broken[0]:
+          raise ZeroDivisionError("boom")
+        return x * 2
 
-      f = fb.Fallback("test feature")
+      f = fb.Fallback("test feature", on_resume=lambda: resumes.append(t[0]), clock=lambda: t[0])
       with mock.patch.object(fb, "SHM_PATH", path):
-        self.assertEqual(f.run(lambda x: x * 2, 3, fallback=0), 6)
-        self.assertEqual(f.run(broken, 1, fallback=-1), -1)
+        self.assertEqual(f.run(feature, 1, fallback=-1), -1)  # fails: stock value
         self.assertTrue(f.tripped)
-        self.assertEqual(f.run(broken, 2, fallback=-1), -1)  # not called again this drive
+        t[0] += 1.0
+        self.assertEqual(f.run(feature, 2, fallback=-1), -1)  # waiting: not called
         self.assertEqual(calls, [1])
-        self.assertEqual(f.run(lambda: 5, fallback=0), 0)
+        t[0] += 1.1
+        self.assertEqual(f.run(feature, 3, fallback=-1), -1)  # tried after 2 s, still broken
+        self.assertEqual(calls, [1, 3])
+        self.assertEqual(len(resumes), 1)
+        t[0] += 4.0
+        self.assertEqual(f.run(feature, 4, fallback=-1), -1)  # the second wait is 5 s
+        self.assertEqual(calls, [1, 3])
+        broken[0] = False
+        t[0] += 1.1
+        self.assertEqual(f.run(feature, 5, fallback=-1), 10)  # back, after on_resume lined it up
+        self.assertFalse(f.tripped)
+        self.assertEqual(len(resumes), 2)
         got = fb.read_fallbacks(path)
-      self.assertEqual(got[0]["name"], "test feature")
-      self.assertIn("ZeroDivisionError", got[0]["error"])
+        self.assertEqual(got[0]["name"], "test feature")
+        self.assertIn("ZeroDivisionError", got[0]["error"])
+        self.assertTrue(got[0]["back"])
+        self.assertEqual(got[0]["count"], 2)
+        t[0] += fb.HEALTHY_S
+        f.run(feature, 6)
+        self.assertEqual(f.failures, 0)  # a clean minute: the next wait starts at 2 s again
 
   def test_fallback_rejects_non_finite(self):
     from openpilot.apex import fallback as fb
@@ -1479,6 +1499,14 @@ class TestKeepThePeace(unittest.TestCase):
     for _ in range(20):  # keeps steering with the stock controller
       torque, _, _ = step()
       self.assertTrue(math.isfinite(torque))
+      self.assertFalse(lac.apex_filters)
+    t = lac._apex_fallback._retry_at + 0.01
+    lac._apex_fallback.clock = lambda: t
+    with mock.patch.object(fb, "record"):
+      torque, _, _ = step()  # the wait is over: the filters run again, starting neutral
+    self.assertTrue(lac.apex_filters)
+    self.assertFalse(lac._apex_fallback.tripped)
+    self.assertTrue(math.isfinite(torque))
 
   def test_torque_nan_falls_back(self):
     from openpilot.apex import fallback as fb
@@ -1498,7 +1526,7 @@ class TestKeepThePeace(unittest.TestCase):
       mc.enabled = mc.active = True
       mc.fail_safe(main_on=True, long_enabled=False)
       self.assertFalse(mc.enabled or mc.active)
-      mc.refresh_config()  # the config thread must not turn it back on this drive
+      mc.refresh_config()  # the config thread must not turn it back on while it's down
       self.assertFalse(mc.feature_enabled)
       snap = mads.read_mads_state()
       self.assertTrue(snap.ts > 0.0)
@@ -1517,6 +1545,103 @@ class TestKeepThePeace(unittest.TestCase):
     self.assertIn("self._apex_fb_sla.run(", src["openpilot/selfdrive/controls/lib/longitudinal_planner.py"])
     self.assertIn("self.mads.fail_safe(", src["openpilot/selfdrive/selfdrived/selfdrived.py"])
     self.assertIn("apex_picked", src["openpilot/selfdrive/modeld/modeld.py"])
+
+
+class TestRevive(unittest.TestCase):
+  """1.1.5: processes that crash mid-drive are started again after a short wait."""
+
+  class _Proc:
+    def __init__(self, name):
+      self.name = name
+      self.shutting_down = False
+      self.proc = types.SimpleNamespace(exitcode=None)
+      self.started = 0
+
+    def stop(self, block=True):
+      if self.proc is not None and self.proc.exitcode is not None:
+        self.proc = None
+
+    def start(self):
+      if self.proc is None:
+        self.proc = types.SimpleNamespace(exitcode=None)
+        self.started += 1
+
+  def _run(self, rv, p):
+    if rv.check(p):
+      p.start()
+      return True
+    p.start()
+    return False
+
+  def test_crashed_process_is_started_again_with_backoff(self):
+    from openpilot.apex import revive
+    t = [0.0]
+    rv = revive.Reviver(clock=lambda: t[0])
+    p = self._Proc("controlsd")
+    with mock.patch.object(revive, "_note"), mock.patch.object(revive, "_log"):
+      self.assertFalse(self._run(rv, p))  # running
+      p.proc.exitcode = 1  # crash
+      self.assertFalse(self._run(rv, p))  # noticed, waits 1 s
+      self.assertEqual(p.started, 0)
+      t[0] += 1.0
+      self.assertTrue(self._run(rv, p))
+      self.assertEqual(p.started, 1)
+      t[0] += 3.0
+      p.proc.exitcode = 1  # crashes again soon: waits 2 s
+      self._run(rv, p)
+      t[0] += 1.5
+      self.assertFalse(self._run(rv, p))
+      t[0] += 0.6
+      self.assertTrue(self._run(rv, p))
+      self.assertEqual(p.started, 2)
+      t[0] += revive.HEALTHY_S + 1  # runs a clean minute: the wait starts over at 1 s
+      self._run(rv, p)
+      p.proc.exitcode = -11
+      self._run(rv, p)
+      t[0] += 1.0
+      self.assertTrue(self._run(rv, p))
+
+  def test_only_safe_processes_and_never_a_stopped_one(self):
+    from openpilot.apex import revive
+    for name in ("card", "pandad", "camerad", "sensord", "loggerd", "jetlinkd"):
+      self.assertNotIn(name, revive.REVIVE)
+    for name in ("controlsd", "plannerd", "radard", "selfdrived", "modeld", "ui", "apex_web"):
+      self.assertIn(name, revive.REVIVE)
+    t = [0.0]
+    rv = revive.Reviver(clock=lambda: t[0])
+    card = self._Proc("card")
+    card.proc.exitcode = 1
+    t[0] += 100
+    with mock.patch.object(revive, "_note"), mock.patch.object(revive, "_log"):
+      self.assertFalse(rv.check(card))  # stays dead, as in stock
+      p = self._Proc("plannerd")
+      p.shutting_down = True  # manager is stopping it on purpose
+      p.proc.exitcode = 0
+      t[0] += 100
+      self.assertFalse(rv.check(p))
+
+  def test_manager_and_modeld_wiring(self):
+    proc_src = (REPO / "openpilot/system/manager/process.py").read_text()
+    self.assertIn("_apex_reviver.check(p)", proc_src)
+    self.assertIn("os.environ[_APEX_REVIVED]", proc_src)
+    modeld = (REPO / "openpilot/selfdrive/modeld/modeld.py").read_text()
+    self.assertIn('not os.environ.get("APEX_REVIVED")', modeld)  # a revived modeld never cycles onroad
+
+  def test_mads_resume_keeps_what_is_steering(self):
+    from openpilot.apex import mads
+    with tempfile.TemporaryDirectory() as td, mock.patch.object(mads, "MADS_SHM_PATH", Path(td) / "mads"):
+      mc = mads.MadsController(types.SimpleNamespace(passive=False))
+      mc.fail_safe(main_on=True, long_enabled=True)
+      mc.resume(steering=True)  # ACC on: stock was steering, MADS keeps it armed
+      self.assertTrue(mc.lat_armed and mc.feature_enabled and not mc.failed)
+      mc.fail_safe(main_on=True, long_enabled=False)
+      mc.resume(steering=False)  # nothing was steering: stays off until the LFA button
+      self.assertFalse(mc.lat_armed)
+
+  def test_retries_look_up_the_current_instance(self):
+    planner = (REPO / "openpilot/selfdrive/controls/lib/longitudinal_planner.py").read_text()
+    self.assertIn("lambda **kw: self._apex_sla.update(**kw)", planner)
+    self.assertIn("drain_sla_buttons(0)", planner)  # a fresh SLA doesn't replay old presses
 
 
 if __name__ == "__main__":

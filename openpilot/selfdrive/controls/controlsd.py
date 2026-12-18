@@ -60,11 +60,12 @@ class Controls:
     self.apex_brake = apex.BrakeAssist(DT_CTRL)
     self.apex_brake_release = apex.BrakeRelease(DT_CTRL)
     self.lat_armed = False  # steering is turned on, though it may be paused right now
-    # apex: keep the peace, an add-on that fails drops to stock openpilot for the rest of the drive (apex/fallback.py)
-    self.apex_fb_blinker = Fallback("blinker steering pause")
-    self.apex_fb_curvature = Fallback("steering filters (curvature)")
-    self.apex_fb_brake = Fallback("brake assist")
-    self.apex_fb_brake_release = Fallback("brake release")
+    # apex: keep the peace, an add-on that fails drops to stock openpilot and comes back once it runs again
+    # (apex/fallback.py). Each on_resume lines the feature's state up with what stock was doing, so it picks up smoothly
+    self.apex_fb_blinker = Fallback("blinker steering pause", on_resume=self.blinker_pause.reset)
+    self.apex_fb_curvature = Fallback("steering filters (curvature)", on_resume=self._apex_resume_curvature)
+    self.apex_fb_brake = Fallback("brake assist", on_resume=lambda: self.apex_brake._reset(self.sm['carState'].aEgo))
+    self.apex_fb_brake_release = Fallback("brake release", on_resume=self.apex_brake_release.reset)
 
     self.pose_calibrator = PoseCalibrator()
     self.calibrated_pose: Pose | None = None
@@ -185,7 +186,7 @@ class Controls:
     lat_delay = self.sm["lateralDelay"].lateralDelay + LAT_SMOOTH_SECONDS
     if self.sm.valid['lateralManeuverPlan']:
       new_desired_curvature = self.sm['lateralManeuverPlan'].desiredCurvature if CC.latActive else self.curvature
-    elif CC.latActive and apex.LATERAL_FILTERS_ENABLED and not self.apex_fb_curvature.tripped:
+    elif CC.latActive and apex.LATERAL_FILTERS_ENABLED:
       new_desired_curvature = self.apex_fb_curvature.run(self._apex_filtered_curvature, model_v2, lat_delay, CS.vEgo, now_mono,
                                                          fallback=model_v2.action.desiredCurvature)
     else:
@@ -223,6 +224,11 @@ class Controls:
         setattr(actuators, p, 0.0)
 
     return CC, lac_log
+
+  def _apex_resume_curvature(self):
+    # start the filters from the curvature being commanded right now
+    self.knot_filter.reset()
+    self.lat_smooth.reset(self.desired_curvature)
 
   def _apex_filtered_curvature(self, model_v2, lat_delay, v_ego, now_mono):
     new_knot = bool(self.sm.updated['modelV2'])

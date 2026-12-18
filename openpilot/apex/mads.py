@@ -77,6 +77,14 @@ class MadsController:
     self.cfg = load_config()
     self.feature_enabled = bool(self.cfg.get("mads_enabled", True)) and not self.failed
 
+  def resume(self, steering: bool) -> None:
+    """Back from fail_safe. Carry on with exactly what is steering now: stock steers with ACC engaged, so MADS keeps
+    that steering armed (ACC engaging latched the panda too); otherwise steering stays off until the LFA button."""
+    self.failed = False
+    self.feature_enabled = bool(self.cfg.get("mads_enabled", True))
+    self.lat_armed = bool(steering) and self.feature_enabled
+    self.soft_timer = 0
+
   def fail_safe(self, main_on: bool, long_enabled: bool) -> None:
     """Keep the peace after a bug in update(): publish MADS as off, so controlsd steers exactly like stock openpilot
     (only with ACC engaged, which the panda allows anyway). Python only ever asks for less than the panda permits."""
