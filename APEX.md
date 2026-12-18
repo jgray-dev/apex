@@ -21,7 +21,7 @@
 - **Openpilot 1.0 Native Autospeed** — untouched planner + `BrakeAssist`.
 - **Funnypilot 3.7.14 Follow Distances + Realistic Stop Gap** — Aggressive `1.25 s`, Standard `1.60 s`, Relaxed `2.05 s`, `+0.35 s` low-speed cushion (`4..14 m/s`), 32% closer on the highway (`14..27 m/s`), `4.5 m` stopped gap (~1 car length, configurable via `stop_distance_m` in `/data/apex/config.json`), `relaxed jerk_factor = 2.0`.
 - **Fresh SET +2 mph & Retained RES Intent** (`cruise.py`).
-- **Funnypilot Speed Limit Assist (SLA)** (`openpilot/apex/sla/`) — 2 s `preActive` arrow tap-to-adopt (Funnypilot: 6 s) (adopts set speed unchanged, carries `%` offset across zones), predictive set-speed ramp ahead of slower/faster zones (arriving 3 s early, monotone latch, dropout grace, mid-ramp delta adjustment), coast-only pre-zone gas gate, supervised `pfeiferj/openpilot-mapd`, and offroad Wi-Fi map/model auto-updater.
+- **Funnypilot Speed Limit Assist (SLA)** (`openpilot/apex/sla/`) — 2 s `preActive` arrow tap-to-adopt (Funnypilot: 6 s; a new zone asks in the direction the limit changed and carries the offset from the previous zone; set speed walked to each new target over ~120 m at 0.3..0.8 m/s²) (adopts set speed unchanged, carries `%` offset across zones), predictive set-speed ramp ahead of slower/faster zones (arriving 3 s early, monotone latch, dropout grace, mid-ramp delta adjustment), coast-only pre-zone gas gate, supervised `pfeiferj/openpilot-mapd`, and offroad Wi-Fi map/model auto-updater.
 
 ### Jetlink (Phone Big Models)
 - **Jetlink v0.9.0** (`jetlink_repo/` + `openpilot/apex/jetlink/`) — runs big models on your phone over USB-C without custom `params_keys.h`.

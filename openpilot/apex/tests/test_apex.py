@@ -737,6 +737,59 @@ class TestSpeedLimitAssist(unittest.TestCase):
     self.assertLess(sla.v_cruise_target, 50.0 * 0.44704 - 0.6)
     self.assertTrue(sla.gas_gate_active)
 
+  def _sla_drive(self, sla, limit_mph, set_mph, frames, buttons=(), v_mph=None):
+    from openpilot.apex.sla.shm import MapSpeedSnapshot
+    snap = MapSpeedSnapshot(valid=True, speed_limit=limit_mph * 0.44704, next_speed_limit=0.0, next_distance=0.0, ts=time.monotonic())
+    v = (v_mph if v_mph is not None else set_mph) * 0.44704
+    for i in range(frames):
+      if i == 0 and buttons:
+        sla.observe_buttons(list(buttons))
+      sla.update(long_enabled=True, v_ego=v, a_ego=0.0, v_cruise_kph=set_mph * 1.609344, is_metric=False, map_snap=snap, publish=False)
+
+  def test_new_zone_asks_in_the_limits_direction_and_carries_the_offset(self):
+    from opendbc.car.structs import car
+    from openpilot.apex.sla.speed_limit_assist import SpeedLimitAssist
+    up = types.SimpleNamespace(type=car.CarState.ButtonEvent.Type.accelCruise, pressed=False)
+    sla = SpeedLimitAssist(is_metric=False)
+    sla.enabled = True
+    self._sla_drive(sla, 45, 60, 80)          # declined: let the 2 s ask run out
+    self.assertEqual(sla.state, "inactive")
+    self._sla_drive(sla, 55, 60, 1)           # 45 -> 55 zone, set speed 60 is above the new limit
+    self.assertEqual((sla.state, sla._ask_dir), ("preActive", 1))   # still asks UP: the limit went up
+    self._sla_drive(sla, 55, 60, 1, buttons=[up])
+    self.assertIn(sla.state, ("active", "adapting"))
+    self.assertAlmostEqual(sla._ratio, (60 - 45) / 45, places=3)  # 60 in a 45 carried into the 55
+    goal = 55 * (1 + (60 - 45) / 45) * 0.44704
+    self.assertLess(sla.v_cruise_target, 61.0 * 0.44704)          # no jump: starts from 60
+    self._sla_drive(sla, 55, 60, 20)
+    self.assertLess(sla.v_cruise_target, goal - 0.5)               # 1 s later still on the way
+    self._sla_drive(sla, 55, 60, 400)
+    self.assertAlmostEqual(sla.v_cruise_target, goal, delta=0.05)
+
+  def test_first_ask_points_from_set_speed_to_the_limit(self):
+    from openpilot.apex.sla.speed_limit_assist import SpeedLimitAssist
+    sla = SpeedLimitAssist(is_metric=False)
+    sla.enabled = True
+    self._sla_drive(sla, 45, 50, 15)
+    self.assertEqual((sla.state, sla._ask_dir), ("preActive", -1))  # 50 in a 45: down
+
+  def test_zone_change_while_on_walks_instead_of_braking(self):
+    from opendbc.car.structs import car
+    from openpilot.apex.sla.speed_limit_assist import SpeedLimitAssist
+    down = types.SimpleNamespace(type=car.CarState.ButtonEvent.Type.decelCruise, pressed=False)
+    sla = SpeedLimitAssist(is_metric=False)
+    sla.enabled = True
+    self._sla_drive(sla, 45, 50, 15)
+    self._sla_drive(sla, 45, 50, 5, buttons=[down])
+    self.assertIn(sla.state, ("active", "adapting"))
+    before = sla.v_cruise_target
+    self._sla_drive(sla, 35, 50, 1)           # unannounced drop to 35
+    self.assertIn(sla.state, ("active", "adapting"))                # stays on
+    self.assertGreater(sla.v_cruise_target, before - 0.05)          # no sudden drop
+    self._sla_drive(sla, 35, 50, 20)
+    self.assertLess(sla.v_cruise_target, before - 0.2)
+    self.assertGreater(sla.v_cruise_target, before - 0.8 * 1.0 - 0.05)  # at most 0.8 m/s^2
+
   def test_preactive_window_is_two_seconds(self):
     from openpilot.apex.sla.shm import MapSpeedSnapshot
     from openpilot.apex.sla.speed_limit_assist import SpeedLimitAssist

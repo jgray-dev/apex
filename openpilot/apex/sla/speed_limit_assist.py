@@ -6,6 +6,10 @@ Exact behavior preserved:
   - Confirm: tapping cruise button in arrow's direction adopts current set speed unchanged
     (button tap swallowed by SlaCruiseBridge) and locks dynamic % offset ratio (clamped ±50%).
     Matching limit during window activates immediately at 0%.
+  - Zone change while SLA is off (Apex 1.1.2): asks in the direction the LIMIT changed, whatever the set speed,
+    and confirming carries the set speed's offset from the previous zone into the new one.
+  - Taking over the set speed (confirm, or a zone change while on) walks it from where it is to the new
+    target over ~120 m (0.3..0.8 m/s^2) instead of jumping.
   - Window expiry: outside the 2 s window, cruise taps are plain speed adjustments until
     next zone change or cycling longitudinal control.
   - Predictive set-speed ramp:
@@ -52,6 +56,9 @@ RAMP_D_MAX = 400.0         # m
 RAMP_ARRIVE_EARLY_T = 3.0  # s of travel
 
 RAMP_UP_T = 5.0
+TRANSITION_D = 120.0       # m (~400 ft) to walk the set speed to a new target
+TRANSITION_RATE_MIN = 0.3  # m/s^2
+TRANSITION_RATE_MAX = 0.8  # m/s^2
 RAMP_UP_T_MAX = 8.0
 RAMP_UP_D_MIN = 40.0
 
@@ -116,6 +123,10 @@ class SpeedLimitAssist:
 
     self.state = "disabled"
     self._state_prev = "disabled"
+    self._ask_dir = 0             # +1 up / -1 down: the button that confirms
+    self._ask_base = 0.0          # zone change: the previous limit the offset is measured from (0 = current limit)
+    self._prev_limit_final = 0.0  # last frame's limit, m/s
+    self._transition_rate = 0.0   # m/s^2 while the set speed walks to a new target
     self._ratio = 0.0
     self._driver_delta = 0.0
     self._driver_adjust = False
@@ -238,23 +249,37 @@ class SpeedLimitAssist:
     self.v_offset = self.effective_speed_limit_target - self.v_ego
     return "adapting" if self.v_offset < LIMIT_SPEED_OFFSET_TH else "active"
 
-  def _enter_pre_active(self) -> None:
+  def _enter_pre_active(self, zone_change: bool = False) -> None:
+    """Ask. On a zone change the arrow follows the limit; otherwise it points from the set speed to the limit."""
     self.state = "preActive"
     self.pre_active_timer = int(PRE_ACTIVE_WINDOW / DT_MDL)
     self._clear_releases()
+    if zone_change and self._prev_limit_final > 0.0 and self.speed_limit_final_last_changed:
+      self._ask_base = self._prev_limit_final
+      self._ask_dir = 1 if self._base_limit > self._prev_limit_final else -1
+    else:
+      self._ask_base = 0.0
+      diff = self.speed_limit_final_last_conv - self.v_cruise_cluster_conv
+      self._ask_dir = (diff > 0) - (diff < 0)
 
   def _activate(self) -> None:
     self._ratio = 0.0
-    self._set_ratio_from_cluster()
+    if self._ask_base > 0.0 and self.v_cruise_cluster > 0.0:
+      ratio = (self.v_cruise_cluster - self._ask_base) / self._ask_base  # offset from the zone the speed was set in
+      self._ratio = max(-RATIO_LIMIT, min(RATIO_LIMIT, ratio))
+    else:
+      self._set_ratio_from_cluster()
     self.state = self._active_or_adapting()
+    self._ask_dir = 0
+    self._ask_base = 0.0
     self._clear_releases()
 
   def _confirm_pressed(self) -> bool:
     if self._base_limit <= 0.0:
       return False
-    if self.v_cruise_cluster_conv < self.speed_limit_final_last_conv:
+    if self._ask_dir > 0:
       return self._consume_release("plus")
-    if self.v_cruise_cluster_conv > self.speed_limit_final_last_conv:
+    if self._ask_dir < 0:
       return self._consume_release("minus")
     return False
 
@@ -266,6 +291,8 @@ class SpeedLimitAssist:
       if not self.long_enabled or not self.enabled:
         self.state = "disabled"
         self._ratio = 0.0
+        self._ask_dir = 0
+        self._ask_base = 0.0
         self._held_buttons.clear()
         self._clear_releases()
       elif self.state in ACTIVE_STATES:
@@ -274,16 +301,16 @@ class SpeedLimitAssist:
         self.state = self._active_or_adapting()
         self._clear_releases()
       elif self.state == "preActive":
-        if self.set_speed_matches_limit or self._confirm_pressed():
+        if (self._ask_dir == 0 and self.set_speed_matches_limit) or self._confirm_pressed():
           self._activate()
         elif self.speed_limit_final_last_changed and self._has_speed_limit:
-          self._enter_pre_active()
+          self._enter_pre_active(zone_change=True)
         elif self.pre_active_timer <= 0 or not self._has_speed_limit:
           self.state = "inactive"
           self._clear_releases()
       else:  # inactive (armed)
         if self._has_speed_limit and (self.speed_limit_final_last_changed or not self._had_speed_limit):
-          self._enter_pre_active()
+          self._enter_pre_active(zone_change=True)
         else:
           self._clear_releases()
     else:  # disabled
@@ -299,8 +326,14 @@ class SpeedLimitAssist:
 
     return self.state in ENABLED_STATES, self.state in ACTIVE_STATES
 
+  @staticmethod
+  def _transition(v0: float, v1: float) -> float:
+    a = abs(v1 ** 2 - v0 ** 2) / (2.0 * TRANSITION_D)
+    return min(max(a, TRANSITION_RATE_MIN), TRANSITION_RATE_MAX)
+
   def _update_cruise_ramp(self) -> None:
     if not self.is_active or self._base_limit <= 0.0:
+      self._transition_rate = 0.0
       self.v_cruise_target = 0.0
       self._latch = 0.0
       self._d_min = float("inf")
@@ -313,7 +346,14 @@ class SpeedLimitAssist:
 
     current_target = self.effective_speed_limit_target
     if self.speed_limit_final_last_changed or self.v_cruise_target <= 0.0:
-      self.v_cruise_target = self._clamp_set_speed(current_target)
+      # start from the set speed as it is and walk to the new target (no sudden gas or brake)
+      if self.v_cruise_target > 0.0:
+        start = self.v_cruise_target
+      else:
+        start = self.v_cruise_cluster if self.v_cruise_cluster > 0.0 else current_target
+      self.v_cruise_target = self._clamp_set_speed(start)
+      goal = self._clamp_set_speed(current_target)
+      self._transition_rate = self._transition(self.v_cruise_target, goal) if abs(goal - self.v_cruise_target) > 0.05 else 0.0
       self._latch = 0.0
       self._d_min = float("inf")
       self._confirm_n = 0
@@ -336,6 +376,7 @@ class SpeedLimitAssist:
         self._driver_adjust = False
         self._driver_displaced = False
         self._driver_delta = 0.0
+        self._transition_rate = 0.0  # the driver picked a speed: theirs is used as is
       return
 
     next_final = self._next_limit_final
@@ -388,9 +429,12 @@ class SpeedLimitAssist:
       self._latch = 0.0
       self._d_min = float("inf")
 
-    max_step = RATE_MAX * DT_MDL
+    rate = self._transition_rate if self._transition_rate > 0.0 and not engaged else RATE_MAX
+    max_step = rate * DT_MDL
     target = min(max(target, self.v_cruise_target - max_step), self.v_cruise_target + max_step)
     self.v_cruise_target = self._clamp_set_speed(target)
+    if abs(self.v_cruise_target - self._clamp_set_speed(current_target)) < 0.05 or engaged:
+      self._transition_rate = 0.0
 
   def _update_gas_gate(self) -> None:
     if not self.is_active or self.v_cruise_target <= 0.0:
@@ -457,6 +501,8 @@ class SpeedLimitAssist:
     self._had_speed_limit = self._has_speed_limit
     self.prev_v_cruise_cluster_conv = self.v_cruise_cluster_conv
     self.prev_speed_limit_final_last_conv = self.speed_limit_final_last_conv
+    if self._has_speed_limit:
+      self._prev_limit_final = self._speed_limit_final_last
     self.frame += 1
 
     if self.is_active and self._base_limit > 0.0:
@@ -464,8 +510,8 @@ class SpeedLimitAssist:
     else:
       self.output_v_target = V_CRUISE_UNSET
 
-    req_plus = self.state == "preActive" and self._base_limit > 0.0 and self.v_cruise_cluster_conv < self.speed_limit_final_last_conv
-    req_minus = self.state == "preActive" and self._base_limit > 0.0 and self.v_cruise_cluster_conv > self.speed_limit_final_last_conv
+    req_plus = self.state == "preActive" and self._base_limit > 0.0 and self._ask_dir > 0
+    req_minus = self.state == "preActive" and self._base_limit > 0.0 and self._ask_dir < 0
     if publish:
       write_sla_state(
         state=self.state,
