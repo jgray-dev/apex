@@ -3,6 +3,7 @@ import raylib_nb as rl
 from dataclasses import dataclass
 from openpilot.cereal import messaging, log
 from opendbc.car.structs import car
+from openpilot.apex.fallback import Fallback
 from openpilot.apex.hud import is_quiet_alert
 from openpilot.selfdrive.ui.ui_state import ui_state
 from openpilot.common.hardware import COMMA_HARDWARE
@@ -107,6 +108,9 @@ def get_alert(sm: messaging.SubMaster) -> Alert | None:
                visual_alert=ss.alertHudVisual, alert_type=ss.alertType)
 
 
+_QUIET = Fallback("quiet alerts")  # apex: if it fails, every alert shows, as in stock
+
+
 class AlertRenderer(Widget):
   def __init__(self):
     super().__init__()
@@ -121,7 +125,7 @@ class AlertRenderer(Widget):
 
   def _render(self, rect: rl.Rectangle):
     alert = get_alert(ui_state.sm)
-    if not alert or is_quiet_alert(alert.alert_type, alert.status):  # apex: UI peace updates
+    if not alert or _QUIET.run(is_quiet_alert, alert.alert_type, alert.status, fallback=False):  # apex: UI peace updates
       return
 
     alert_rect = self._get_alert_rect(rect, alert.size)

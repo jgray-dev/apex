@@ -5,6 +5,7 @@ from numbers import Number
 
 from openpilot import apex
 from openpilot.apex.lateral import BlinkerPauseLateral, KnotFilter, LatSmoother
+from openpilot.apex.fallback import Fallback
 from openpilot.apex.mads import read_mads_state
 from openpilot.cereal import log
 from opendbc.car.structs import car
@@ -59,6 +60,11 @@ class Controls:
     self.apex_brake = apex.BrakeAssist(DT_CTRL)
     self.apex_brake_release = apex.BrakeRelease(DT_CTRL)
     self.lat_armed = False  # steering is turned on, though it may be paused right now
+    # apex: keep the peace, an add-on that fails drops to stock openpilot for the rest of the drive (apex/fallback.py)
+    self.apex_fb_blinker = Fallback("blinker steering pause")
+    self.apex_fb_curvature = Fallback("steering filters (curvature)")
+    self.apex_fb_brake = Fallback("brake assist")
+    self.apex_fb_brake_release = Fallback("brake release")
 
     self.pose_calibrator = PoseCalibrator()
     self.calibrated_pose: Pose | None = None
@@ -125,7 +131,8 @@ class Controls:
     lat_wanted = lat_base and not CS.steerFaultTemporary and not CS.steerFaultPermanent and \
                  (not standstill or self.CP.steerAtStandstill)
     now_mono = time.monotonic()
-    blinker_paused = self.blinker_pause.update(
+    blinker_paused = self.apex_fb_blinker.run(
+      self.blinker_pause.update,
       CS,
       lane_changing=model_v2.meta.laneChangeState == LaneChangeState.laneChangeStarting,
       model=model_v2,
@@ -134,6 +141,7 @@ class Controls:
       stamp=self.sm.logMonoTime['modelV2'],
       valid=self.sm.valid['modelV2'],
       measured_curvature=self.curvature,
+      fallback=False,  # stock openpilot: the blinker never pauses steering (the driver can always override)
     ) if lat_wanted else (self.blinker_pause.reset() or False)
     CC.latActive = bool(lat_wanted and not blinker_paused)
     if blinker_paused:
@@ -159,29 +167,27 @@ class Controls:
     pid_accel_limits = self.CI.get_pid_accel_limits(self.CP, CS.vEgo, CS.vCruise * CV.KPH_TO_MS)
     actuators.accel = float(self.LoC.update(CC.longActive, CS, long_plan.aTarget, long_plan.shouldStop, pid_accel_limits))
     if apex.BRAKE_ASSIST_ENABLED:  # apex: K5 lag-aware closed-loop brake verification
-      actuators.accel = float(self.apex_brake.update(
+      actuators.accel = float(self.apex_fb_brake.run(
+        self.apex_brake.update,
         actuators.accel, CS.aEgo, CS.vEgo, bool(CC.longActive),
         bool(CS.gasPressed or CS.brakePressed),
         self.LoC.long_control_state == car.CarControl.Actuators.LongControlState.stopping,
+        fallback=actuators.accel,
       ))
     # apex: ease off the brakes gradually instead of dropping them when the lead pulls away
-    actuators.accel = float(self.apex_brake_release.update(actuators.accel, bool(CC.longActive), CS.vEgo,
-                                                           bool(CS.gasPressed or CS.brakePressed)))
+    actuators.accel = float(self.apex_fb_brake_release.run(
+      self.apex_brake_release.update, actuators.accel, bool(CC.longActive), CS.vEgo, bool(CS.gasPressed or CS.brakePressed),
+      fallback=actuators.accel,
+    ))
 
     # Steering PID loop and lateral MPC
     # Reset desired curvature to current to avoid violating the limits on engage
     lat_delay = self.sm["lateralDelay"].lateralDelay + LAT_SMOOTH_SECONDS
     if self.sm.valid['lateralManeuverPlan']:
       new_desired_curvature = self.sm['lateralManeuverPlan'].desiredCurvature if CC.latActive else self.curvature
-    elif CC.latActive and apex.LATERAL_FILTERS_ENABLED:
-      new_knot = bool(self.sm.updated['modelV2'])
-      next_est = self._model_lookahead_curv(model_v2, lat_delay, CS.vEgo) if new_knot else None
-      model_curv = model_v2.action.desiredCurvature
-      if new_knot:
-        model_curv = self.knot_filter.update(model_curv, CS.vEgo)
-      new_desired_curvature = self.lat_smooth.update(model_curv, new_knot, now_mono, next_est)
-      if new_knot:
-        self.knot_filter.set_prediction(next_est)
+    elif CC.latActive and apex.LATERAL_FILTERS_ENABLED and not self.apex_fb_curvature.tripped:
+      new_desired_curvature = self.apex_fb_curvature.run(self._apex_filtered_curvature, model_v2, lat_delay, CS.vEgo, now_mono,
+                                                         fallback=model_v2.action.desiredCurvature)
     else:
       new_desired_curvature = model_v2.action.desiredCurvature if CC.latActive else self.curvature
     self.desired_curvature, curvature_limited = clip_curvature(CS.vEgo, self.desired_curvature, new_desired_curvature, lp.roll)
@@ -217,6 +223,17 @@ class Controls:
         setattr(actuators, p, 0.0)
 
     return CC, lac_log
+
+  def _apex_filtered_curvature(self, model_v2, lat_delay, v_ego, now_mono):
+    new_knot = bool(self.sm.updated['modelV2'])
+    next_est = self._model_lookahead_curv(model_v2, lat_delay, v_ego) if new_knot else None
+    model_curv = model_v2.action.desiredCurvature
+    if new_knot:
+      model_curv = self.knot_filter.update(model_curv, v_ego)
+    curvature = float(self.lat_smooth.update(model_curv, new_knot, now_mono, next_est))
+    if new_knot:
+      self.knot_filter.set_prediction(next_est)
+    return curvature
 
   def _model_lookahead_curv(self, model_v2, lat_delay, vego):
     # apex: where the next model action should be, for KnotFilter & LatSmoother. Take only the change from the plan:

@@ -2,6 +2,7 @@ import time
 import numpy as np
 import raylib_nb as rl
 from openpilot import apex
+from openpilot.apex.fallback import Fallback
 from openpilot.apex.hud import ApexHudOverlays, EdgeGlow, FollowLine
 from openpilot.cereal import log
 from openpilot.cereal.visionipc import VisionStreamType
@@ -57,6 +58,11 @@ class AugmentedRoadView(CameraView):
     self._apex_cfg_t = 0.0
     self._apex_show_edge_glow = True
     self._apex_show_follow_bar = True
+    # apex: keep the peace, a HUD widget that fails disappears for the drive instead of taking the ui down
+    self._apex_fb_follow = Fallback("HUD follow bar")
+    self._apex_fb_glow = Fallback("HUD edge glow")
+    self._apex_fb_overlays = Fallback("HUD speed limit sign / brake dot")
+    self._apex_fb_cfg = Fallback("HUD settings")
 
   def _render(self, rect):
     # Only render when system is started to avoid invalid data access
@@ -93,17 +99,18 @@ class AugmentedRoadView(CameraView):
     now_t = time.monotonic()
     if now_t - self._apex_cfg_t >= 5.0:
       self._apex_cfg_t = now_t
-      cfg = apex.load_config()
+      cfg = self._apex_fb_cfg.run(apex.load_config, fallback={})
       self._apex_show_edge_glow = bool(cfg.get("edge_glow", True))
       self._apex_show_follow_bar = bool(cfg.get("follow_bar", True))
-    if self._apex_show_follow_bar:
-      self._apex_follow_line.draw(self.model_renderer, ui_state.sm, self._content_rect)  # apex: 3D follow bar
+    if self._apex_show_follow_bar:  # apex: 3D follow bar
+      self._apex_fb_follow.run(self._apex_follow_line.draw, self.model_renderer, ui_state.sm, self._content_rect)
     # apex: Edge Glow + Blinker/BSD Side Glows (uses true CC.latActive/longActive -> zero flicker)
     sm = ui_state.sm
     cs = sm['carState']
     cc = sm['carControl']
     if self._apex_show_edge_glow:
-      self._apex_edge_glow.render(
+      self._apex_fb_glow.run(
+        self._apex_edge_glow.render,
         self._content_rect,
         lat_active=bool(cc.latActive),
         long_active=bool(cc.longActive),
@@ -115,7 +122,7 @@ class AugmentedRoadView(CameraView):
         time_s=now_t,
       )
     self._hud_renderer.render(self._content_rect)
-    self._apex_overlays.render(self._content_rect, sm, ui_state.is_metric)  # apex: brake dot, SLA sign, Jetlink pill
+    self._apex_fb_overlays.run(self._apex_overlays.render, self._content_rect, sm, ui_state.is_metric)  # apex: brake dot, SLA sign, Jetlink pill
     self.alert_renderer.render(self._content_rect)
     if not apex.DRIVER_MONITORING_OFF:  # apex: hide driver-face widget when DM is off
       self.driver_state_renderer.render(self._content_rect)
@@ -139,7 +146,13 @@ class AugmentedRoadView(CameraView):
 
   def _draw_border(self, rect: rl.Rectangle):
     rl.draw_rectangle_lines_ex(rect, UI_BORDER_SIZE, rl.BLACK)
-    # apex: EdgeGlow replaces the solid status ring; keep clean black outer frame only
+    # apex: EdgeGlow replaces the solid status ring; keep clean black outer frame only.
+    # If the glow failed this drive, the stock ring comes back so engagement is always shown
+    if self._apex_fb_glow.tripped:
+      border_color = BORDER_COLORS.get(ui_state.status, BORDER_COLORS[UIStatus.DISENGAGED])
+      border_rect = rl.Rectangle(rect.x + UI_BORDER_SIZE, rect.y + UI_BORDER_SIZE,
+                                 rect.width - 2 * UI_BORDER_SIZE, rect.height - 2 * UI_BORDER_SIZE)
+      rl.draw_rectangle_rounded_lines_ex(border_rect, 0.12, 10, UI_BORDER_SIZE, border_color)
 
   def _switch_stream_if_needed(self, sm):
     if sm['carParams'].openpilotLongitudinalControl and WIDE_CAM in self.available_streams:

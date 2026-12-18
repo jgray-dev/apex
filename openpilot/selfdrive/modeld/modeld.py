@@ -258,6 +258,7 @@ def load_small_model(cam_w: int, cam_h: int) -> ModelState:
     try:
       model = ModelState(cam_w, cam_h, False, picked)
       model.warmup()  # a model built for another openpilot often loads and only fails on its first frame
+      model.apex_picked = True  # mid-drive failures swap to the built-in model (see the run loop)
       return model
     except Exception as e:
       cloudlog.exception(f"selected small model failed, using the built-in one: {picked}")
@@ -472,16 +473,26 @@ def main(demo=False):
         run_count = 0
     except Exception:
       if not model.chestnut:
-        raise
-      # fallback to small model
-      cloudlog.exception("big model failed, fall back to small")
-      params.put_bool("ChestnutActive", False)
-      model = small_model
-      assert model is not None
-      if chestnut_state is not None:
-        chestnut_state.big = False
-      run_count = 0
-      model_output = None
+        # apex: keep the peace, the picked on-device model failing mid-drive swaps to the built-in one, like the big model
+        # falls back to the small one. The built-in model failing is a real fault, as in stock
+        if not (getattr(model, 'apex_picked', False) and model is small_model and jetlink_model is None):
+          raise
+        cloudlog.exception("apex: selected small model failed mid-drive, using the built-in one")
+        from openpilot.apex.fallback import record
+        record("selected driving model", "failed mid-drive, using the built-in model")
+        model = small_model = ModelState(cam_w, cam_h, False)
+        run_count = 0
+        model_output = None
+      else:
+        # fallback to small model
+        cloudlog.exception("big model failed, fall back to small")
+        params.put_bool("ChestnutActive", False)
+        model = small_model
+        assert model is not None
+        if chestnut_state is not None:
+          chestnut_state.big = False
+        run_count = 0
+        model_output = None
     mt2 = time.perf_counter()
     model_execution_time = mt2 - mt1
 

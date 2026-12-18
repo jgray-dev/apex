@@ -15,6 +15,9 @@ RADAR_MSG_COUNT = 32
 # outputs followed ("Communication Issue Between Processes: longitudinalPlan, radarState, driverAssistance").
 # While quiet, publish empty radar data at 20 Hz: exactly what a K5 without radar points always does.
 RADAR_QUIET_FRAMES = 20
+# apex: a radar frame with bus errors (late or missing track messages) used to raise canError, and with openpilot
+# longitudinal selfdrived turns that into "CAN Error" and disengages. Stock never reads this bus on the K5, so
+# such a frame is camera-only instead: no points, no error. The car's own CAN (carState.canValid) is untouched.
 
 # POC for parsing corner radars: https://github.com/commaai/openpilot/pull/24221/
 
@@ -34,6 +37,7 @@ class RadarInterface(RadarInterfaceBase):
     self.trigger_msg = RADAR_START_ADDR + RADAR_MSG_COUNT - 1
     self.quiet_frames = 0
     self.quiet = False
+    self.bad_frames = 0
 
   def update(self, can_strings):
     ret = super().update(can_strings)
@@ -44,6 +48,14 @@ class RadarInterface(RadarInterfaceBase):
         carlog.warning(f"apex radar: points back after {self.quiet_frames} frames")
       self.quiet = False
       self.quiet_frames = 0
+      if ret.errors.canError:
+        if self.bad_frames == 0:
+          carlog.error("apex radar: radar bus errors, using camera-only leads")
+        self.bad_frames += 1
+        return structs.RadarData()
+      if self.bad_frames:
+        carlog.warning(f"apex radar: radar bus good again after {self.bad_frames} bad frames")
+        self.bad_frames = 0
       return ret
 
     self.quiet_frames += 1

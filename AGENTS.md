@@ -63,6 +63,14 @@ Read this before modifying code or shipping a release. Every item below comes fr
 1. **The Worker address and token never go in git: the repo is public.** They live in `/data/apex/drives_cloud.json` (mode 600, set from the Web UI or over SSH) or Funnypilot's `/data/funnypilot_harvest/cloud.json`. The Web UI only ever returns status.
 2. **`apex_drive_upload` holds no messaging subscription, runs only with `IsOffroad` on unmetered Wi-Fi, and is in selfdrived's ignored processes.** Never gate driving on it. Free-space pressure always deletes; only the 7-day expiry waits for uploads (30 days at most).
 
+## Keep the Peace (Fallback Rules)
+
+The user's rule: when something fails, fall back safely and keep driving, the way Jetlink drops to the small model and the K5 radar drops to camera-only leads. An add-on's bug must never become a disengagement.
+
+1. **Every Apex hook inside a driving process (controlsd, plannerd, radard, card, selfdrived, modeld, ui) runs through `apex/fallback.py`'s `Fallback`** or an equivalent try/except with a stock fallback. On its first exception or non-finite number it logs once (`apex fallback:`), notes it for the Web UI ("Ran stock instead", `/api/fallbacks`), and returns the stock value for the rest of the drive. New hooks get one too (`test_driving_processes_guard_apex_hooks`).
+2. **The fallback is always what stock openpilot does, never something new.** Blinker pause broken: steering doesn't pause (stock). Steering filters broken: stock torque controller. SLA broken: set speed stays where SLA left it. MADS broken: steer only with ACC, like stock (`MadsController.fail_safe`), with "Steering Assist Temporarily Unavailable" if it was steering on its own. Edge glow broken: the stock status ring returns. Picked small model broken mid-drive: the built-in model.
+3. **Real faults still fault.** The car's own CAN, the panda, the built-in model, controls mismatch and stale MADS state (selfdrived died) are not add-ons: never wrap those in a fallback.
+
 ## Driving Model Rules
 
 1. **OP 1.0's model has its own steering output, and it does not match its plan.**

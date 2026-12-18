@@ -70,11 +70,20 @@ class MadsController:
     self._prev_sd_enabled = False
     self._last_write_t = 0.0
     self._last_written: tuple[bool, ...] | None = None
+    self.failed = False            # update() raised: stock openpilot steering for the rest of the drive
 
   def refresh_config(self) -> None:
     """Call only from off-loop config/params thread, never on the 100 Hz hot path."""
     self.cfg = load_config()
-    self.feature_enabled = bool(self.cfg.get("mads_enabled", True))
+    self.feature_enabled = bool(self.cfg.get("mads_enabled", True)) and not self.failed
+
+  def fail_safe(self, main_on: bool, long_enabled: bool) -> None:
+    """Keep the peace after a bug in update(): publish MADS as off, so controlsd steers exactly like stock openpilot
+    (only with ACC engaged, which the panda allows anyway). Python only ever asks for less than the panda permits."""
+    self.failed = True
+    self.feature_enabled = False
+    self.refused = False
+    self._off(main_on, long_enabled)
 
   def update(self, CS: car.CarState, selfdrive_enabled: bool, selfdrive_active: bool,
              initialized: bool, hard_blocked: bool = False,
@@ -217,5 +226,5 @@ def read_mads_state(max_age: float = MADS_STALE_S) -> MadsSnapshot:
       parked=bool(d.get("parked", False)),
       ts=ts,
     )
-  except (OSError, ValueError, TypeError):
+  except (OSError, ValueError, TypeError, AttributeError):  # AttributeError: valid JSON that isn't an object
     return MadsSnapshot()

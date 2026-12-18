@@ -19,6 +19,7 @@ from openpilot.common.gps import get_gps_location_service
 from openpilot import apex
 from openpilot.apex.jetlink import adapter as jetlink_adapter
 from openpilot.apex.jetlink.upgrade import is_shadow_settling
+from openpilot.apex.fallback import Fallback
 from openpilot.apex.mads import MadsController
 from openpilot.selfdrive.car.car_events import CarEvents
 from openpilot.selfdrive.locationd.helpers import PoseCalibrator, Pose
@@ -148,6 +149,7 @@ class SelfdriveD:
     self.dm_uncertain_alerted = False
     self.state_machine = StateMachine()
     self.mads = MadsController(self.CP)  # apex: independent lateral & longitudinal MADS
+    self._mads_fallback = Fallback("independent steering (MADS)")
     self._tx_blocked_prev = 0
     self._lat_blocked_count = 0
     self._panda_ready_count = 0
@@ -644,10 +646,19 @@ class SelfdriveD:
       ET.NO_ENTRY in EVENTS.get(e, {}) and e not in MADS_NO_ENTRY_EXEMPT
       for e in self.events.names
     )
-    self.mads.update(
-      CS, self.enabled, self.active, self.initialized and self._panda_ready_count >= 3,
-      hard_blocked=mads_hard_blocked, soft_blocked=mads_soft_blocked, no_entry=mads_no_entry,
-    )
+    try:
+      if not self._mads_fallback.tripped:
+        self.mads.update(
+          CS, self.enabled, self.active, self.initialized and self._panda_ready_count >= 3,
+          hard_blocked=mads_hard_blocked, soft_blocked=mads_soft_blocked, no_entry=mads_no_entry,
+        )
+    except Exception as e:
+      # apex: keep the peace, a MADS bug falls back to stock steering (with ACC) instead of taking selfdrived down
+      self._mads_fallback.trip(e)
+      if mads_was_enabled and not self.enabled:
+        self.events.add(EventName.steerTempUnavailableSilent)  # it was steering on its own: say it let go
+    if self._mads_fallback.tripped:  # from the failing frame on: MADS published off, steering is stock
+      self.mads.fail_safe(bool(CS.cruiseState.available), self.enabled)
     self.update_alerts(CS, mads_was_enabled=mads_was_enabled)
 
     self.publish_selfdriveState(CS)

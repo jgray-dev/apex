@@ -25,8 +25,8 @@ def main():
 
   while True:
     sm.update()
-    if longitudinal_planner._apex_sla is not None:
-      longitudinal_planner._apex_sla.observe_button_ring()
+    if longitudinal_planner._apex_sla is not None:  # apex: a failure here turns SLA off, never plannerd
+      longitudinal_planner._apex_fb_sla.run(longitudinal_planner._apex_sla.observe_button_ring)
     if sm.updated['modelV2']:
       if sm.frame % 100 == 0:
         longitudinal_planner._is_metric = params.get_bool("IsMetric")

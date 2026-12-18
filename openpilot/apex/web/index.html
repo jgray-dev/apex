@@ -250,6 +250,14 @@ pre{font-family:var(--mono);font-size:12px;white-space:pre-wrap;word-break:break
         </div>
       </div>
 
+      <div id="fbWrap" hidden>
+        <h2>Ran stock instead</h2>
+        <div class="card">
+          <div class="lbl">These Apex features failed and turned themselves off for the rest of that drive</div>
+          <div id="fbList" style="margin-top:6px;font-size:13px"></div>
+        </div>
+      </div>
+
       <h2>Drive uploads</h2>
       <div class="card" style="display:flex;gap:12px;align-items:center;flex-wrap:wrap">
         <div style="flex:1;min-width:200px">
@@ -445,6 +453,18 @@ async function loadOverview(){
     if(u.error) t += `. Last error: ${u.error}`;
     $("#upLabel").textContent = t;
     $("#bUpLink").textContent = u.linked ? "Relink" : "Link";
+  }catch{}
+  try{
+    const f = await api("/api/fallbacks");
+    const list = $("#fbList");
+    list.replaceChildren();
+    for(const x of f.fallbacks || []){
+      const row = document.createElement("div");
+      const when = new Date(x.t * 1000).toLocaleTimeString([], {hour:"numeric", minute:"2-digit"});
+      row.textContent = `${when}  ${x.name}: ${x.error}`;
+      list.appendChild(row);
+    }
+    $("#fbWrap").hidden = !(f.fallbacks || []).length;
   }catch{}
   try{
     const m = await api("/api/models");

@@ -4,6 +4,7 @@ import numpy as np
 from collections import deque
 
 from openpilot import apex
+from openpilot.apex.fallback import Fallback
 from openpilot.apex.lateral import (
   BumpDamper,
   EpsTorqueGovernor,
@@ -63,11 +64,14 @@ class LatControlTorque(LatControl):
     self._handback = LatHandback(self.dt)
     self._eps_governor = EpsTorqueGovernor(self.dt)
     self._override_scale = 1.0
+    self.apex_filters = apex.LATERAL_FILTERS_ENABLED
+    self._apex_fallback = Fallback("steering filters (torque controller)")
 
   def reset(self):
     super().reset()
     self.pid.reset()
-    self._motion_credit.reset()
+    if self.apex_filters:
+      self._motion_credit.reset()
 
   def update_torque_parameters(self, latAccelFactor, latAccelOffset, friction):
     self.torque_params.latAccelFactor = latAccelFactor
@@ -84,9 +88,28 @@ class LatControlTorque(LatControl):
     pid_log.version = VERSION
     now = time.monotonic()
     measured_curvature = -VM.calc_curvature(math.radians(CS.steeringAngleDeg - params.angleOffsetDeg), CS.vEgo, params.roll)
-    measurement = measured_curvature * CS.vEgo ** 2
     future_desired_lateral_accel = desired_curvature * CS.vEgo ** 2
     self.lat_accel_request_buffer.append(future_desired_lateral_accel)
+    args = (pid_log, now, active, CS, VM, params, steer_limited_by_safety, curvature_limited, lat_delay, calibrated_pose,
+            measured_curvature, future_desired_lateral_accel)
+    if not self.apex_filters:
+      return self._update(*args)
+    try:
+      out = self._update(*args)
+      if not math.isfinite(out[0]):
+        raise ValueError(f"non-finite steering torque {out[0]}")
+      return out
+    except Exception as e:
+      # apex: keep the peace, a failing filter hands steering to the stock torque controller for the rest of the drive
+      self.apex_filters = False
+      self._apex_fallback.trip(e)
+      pid_log = log.ControlsState.LateralTorqueState.new_message()
+      pid_log.version = VERSION
+      return self._update(pid_log, *args[1:])
+
+  def _update(self, pid_log, now, active, CS, VM, params, steer_limited_by_safety, curvature_limited, lat_delay, calibrated_pose,
+              measured_curvature, future_desired_lateral_accel):
+    measurement = measured_curvature * CS.vEgo ** 2
 
     roll_compensation = params.roll * ACCELERATION_DUE_TO_GRAVITY
     curvature_deadzone = abs(VM.calc_curvature(math.radians(self.steering_angle_deadzone_deg), CS.vEgo, 0.0))
@@ -101,7 +124,7 @@ class LatControlTorque(LatControl):
     # apex: bump / weight-transfer damper on calibrated IMU pitch-rate spikes
     damp = 1.0
     friction_credit = 0.0
-    if apex.LATERAL_FILTERS_ENABLED:
+    if self.apex_filters:
       pitch_rate_deg = math.degrees(calibrated_pose.angular_velocity.pitch) if calibrated_pose is not None else 0.0
       damp = self._bump_damper.update(pitch_rate_deg)
       if damp < 1.0:
@@ -137,7 +160,7 @@ class LatControlTorque(LatControl):
     # latAccelOffset corrects roll compensation bias from device roll misalignment relative to car roll
     ff -= self.torque_params.latAccelOffset
     friction_input_raw = friction_error + damp * JERK_GAIN * desired_lateral_jerk
-    if apex.LATERAL_FILTERS_ENABLED:
+    if self.apex_filters:
       friction_credit = motion_credit(
         friction_input_raw, measured_rate, reference_travel,
         preview_frames * self.dt, CS.vEgo, enabled=motion_enabled,
@@ -153,15 +176,16 @@ class LatControlTorque(LatControl):
     if not active:
       output_torque = 0.0
       pid_log.active = False
-      self._handback.reset()
       self._override_scale = 1.0
-      self._eps_governor.reset()
-      self._bump_damper.reset()
+      if self.apex_filters:
+        self._handback.reset()
+        self._eps_governor.reset()
+        self._bump_damper.reset()
     else:
       # do error correction in lateral acceleration space, convert at end to handle non-linear torque responses correctly
       pid_log.error = float(error)
 
-      if apex.LATERAL_FILTERS_ENABLED:
+      if self.apex_filters:
         self._override_scale = self._handback.update(CS.steeringPressed, setpoint, raw_measurement, CS.steeringTorque)
         if self._handback.engaged:
           self.pid.i *= (1.0 - self.dt / INTEGRATOR_BLEED_TAU)
@@ -177,7 +201,7 @@ class LatControlTorque(LatControl):
       output_lataccel = self.pid.update(pid_log.error, speed=CS.vEgo, feedforward=ff, freeze_integrator=freeze_integrator)
       output_torque = self.torque_from_lateral_accel(output_lataccel, self.torque_params)
 
-      if apex.LATERAL_FILTERS_ENABLED:
+      if self.apex_filters:
         output_torque *= self._override_scale
         # apex: EPS torque governor (K5 classic-CAN hardware mirror + damped recovery), LAST in torque chain
         output_torque = -self._eps_governor.update(-output_torque, CS.steeringTorque)
@@ -192,7 +216,7 @@ class LatControlTorque(LatControl):
       pid_log.desiredLateralAccel = float(setpoint)
       pid_log.desiredLateralJerk = float(desired_lateral_jerk)
       pid_log.saturated = bool(self._check_saturation(
-        self.steer_max - abs(output_torque) < 1e-3 or self._eps_governor.driver_limited,
+        self.steer_max - abs(output_torque) < 1e-3 or (self.apex_filters and self._eps_governor.driver_limited),
         CS, steer_limited_by_safety, curvature_limited,
       ))
 

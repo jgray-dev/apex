@@ -1384,5 +1384,140 @@ class TestK5RadarQuiet(unittest.TestCase):
     self.assertFalse(RI.quiet)
 
 
+class TestKeepThePeace(unittest.TestCase):
+  """1.1.4: an Apex add-on that fails falls back to stock openpilot for the drive, it never takes a driving process down."""
+
+  def test_fallback_trips_once_and_returns_stock(self):
+    from openpilot.apex import fallback as fb
+    with tempfile.TemporaryDirectory() as td:
+      path = Path(td) / "fallbacks.json"
+      calls = []
+
+      def broken(x):
+        calls.append(x)
+        raise ZeroDivisionError("boom")
+
+      f = fb.Fallback("test feature")
+      with mock.patch.object(fb, "SHM_PATH", path):
+        self.assertEqual(f.run(lambda x: x * 2, 3, fallback=0), 6)
+        self.assertEqual(f.run(broken, 1, fallback=-1), -1)
+        self.assertTrue(f.tripped)
+        self.assertEqual(f.run(broken, 2, fallback=-1), -1)  # not called again this drive
+        self.assertEqual(calls, [1])
+        self.assertEqual(f.run(lambda: 5, fallback=0), 0)
+        got = fb.read_fallbacks(path)
+      self.assertEqual(got[0]["name"], "test feature")
+      self.assertIn("ZeroDivisionError", got[0]["error"])
+
+  def test_fallback_rejects_non_finite(self):
+    from openpilot.apex import fallback as fb
+    with mock.patch.object(fb, "record"):
+      f = fb.Fallback("nan feature")
+      self.assertEqual(f.run(lambda: float("nan"), fallback=1.5), 1.5)
+      self.assertTrue(f.tripped)
+
+  def test_radar_bus_errors_are_camera_only_not_can_error(self):
+    from opendbc.can import CANPacker
+    from opendbc.car import structs
+    from opendbc.car.hyundai import radar_interface as ri
+    RI = ri.RadarInterface(structs.CarParams(carFingerprint="KIA_K5_2021", radarUnavailable=False))
+    packer = CANPacker("hyundai_kia_mando_front_radar_generated")
+    t = [0]
+
+    def frame(skip=()):
+      out = []
+      for addr in range(ri.RADAR_START_ADDR, ri.RADAR_START_ADDR + ri.RADAR_MSG_COUNT):
+        if addr in skip:
+          continue
+        vals = {"STATE": 3, "AZIMUTH": 0.0, "LONG_DIST": 30.0, "REL_SPEED": -1.0} if addr == ri.RADAR_START_ADDR else {"STATE": 0}
+        a, dat, _ = packer.make_can_msg(f"RADAR_TRACK_{addr:x}", 1, vals)
+        out.append((a, dat, 1))
+      return out
+
+    outs = []
+    for i in range(400):
+      t[0] += 10_000_000
+      skip = (ri.RADAR_START_ADDR + 1,) if 100 <= i < 300 else ()  # one track message missing for 2 s
+      out = RI.update([(t[0], frame(skip) if i % 5 == 0 else [])])
+      if out is not None:
+        outs.append((i, out))
+    self.assertTrue(all(not o.errors.canError for _, o in outs))
+    self.assertTrue(any(100 <= i < 300 and len(o.points) == 0 for i, o in outs))  # camera-only while the bus is bad
+    self.assertEqual(len(outs[-1][1].points), 1)  # points back after
+    self.assertEqual(RI.bad_frames, 0)
+
+  def _torque(self):
+    from opendbc.car.hyundai.interface import CarInterface
+    from opendbc.car.structs import car
+    from opendbc.car.vehicle_model import VehicleModel
+    from openpilot.selfdrive.controls.lib.latcontrol_torque import LatControlTorque
+    CPs = CarInterface.get_non_essential_params("KIA_K5_2021")
+    CP = CPs.as_reader()
+    lac = LatControlTorque(CP, CarInterface(CPs), 0.01)
+    VM = VehicleModel(CP)
+    params = types.SimpleNamespace(angleOffsetDeg=0.0, roll=0.0)
+    cs = car.CarState.new_message(vEgo=20.0, steeringAngleDeg=1.0)
+    return lac, lambda: lac.update(True, cs, VM, params, False, 0.002, False, 0.2)
+
+  def test_torque_filters_fall_back_to_stock_controller(self):
+    from openpilot.apex import fallback as fb
+    from openpilot import apex
+    if not apex.LATERAL_FILTERS_ENABLED:
+      self.skipTest("lateral filters off")
+    lac, step = self._torque()
+    for _ in range(50):
+      step()
+    stock, _ = self._torque()
+    stock.apex_filters = False
+    with mock.patch.object(fb, "record"), mock.patch.object(lac._bump_damper, "update", side_effect=RuntimeError("bug")):
+      buf_len = len(lac.lat_accel_request_buffer)
+      torque, _, pid_log = step()
+    self.assertFalse(lac.apex_filters)
+    self.assertTrue(math.isfinite(torque))
+    self.assertTrue(pid_log.active)
+    self.assertEqual(len(lac.lat_accel_request_buffer), buf_len)
+    for _ in range(20):  # keeps steering with the stock controller
+      torque, _, _ = step()
+      self.assertTrue(math.isfinite(torque))
+
+  def test_torque_nan_falls_back(self):
+    from openpilot.apex import fallback as fb
+    from openpilot import apex
+    if not apex.LATERAL_FILTERS_ENABLED:
+      self.skipTest("lateral filters off")
+    lac, step = self._torque()
+    with mock.patch.object(fb, "record"), mock.patch.object(lac._eps_governor, "update", return_value=float("nan")):
+      torque, _, _ = step()
+    self.assertFalse(lac.apex_filters)
+    self.assertTrue(math.isfinite(torque))
+
+  def test_mads_fail_safe_publishes_stock_steering(self):
+    from openpilot.apex import mads
+    with tempfile.TemporaryDirectory() as td, mock.patch.object(mads, "MADS_SHM_PATH", Path(td) / "mads"):
+      mc = mads.MadsController(types.SimpleNamespace(passive=False))
+      mc.enabled = mc.active = True
+      mc.fail_safe(main_on=True, long_enabled=False)
+      self.assertFalse(mc.enabled or mc.active)
+      mc.refresh_config()  # the config thread must not turn it back on this drive
+      self.assertFalse(mc.feature_enabled)
+      snap = mads.read_mads_state()
+      self.assertTrue(snap.ts > 0.0)
+      self.assertFalse(snap.feature_enabled)  # controlsd then steers like stock openpilot: with ACC only
+
+  def test_driving_processes_guard_apex_hooks(self):
+    src = {p: (REPO / p).read_text() for p in (
+      "openpilot/selfdrive/controls/controlsd.py", "openpilot/selfdrive/controls/lib/longitudinal_planner.py",
+      "openpilot/selfdrive/controls/plannerd.py", "openpilot/selfdrive/car/cruise.py",
+      "openpilot/selfdrive/selfdrived/selfdrived.py", "openpilot/selfdrive/ui/onroad/augmented_road_view.py",
+      "openpilot/selfdrive/ui/onroad/alert_renderer.py", "openpilot/selfdrive/controls/lib/desire_helper.py",
+      "openpilot/selfdrive/modeld/modeld.py")}
+    for p, text in src.items():
+      self.assertTrue("Fallback" in text or "_fb_" in text or "apex.fallback" in text, p)
+    self.assertIn("self.apex_fb_blinker.run(", src["openpilot/selfdrive/controls/controlsd.py"])
+    self.assertIn("self._apex_fb_sla.run(", src["openpilot/selfdrive/controls/lib/longitudinal_planner.py"])
+    self.assertIn("self.mads.fail_safe(", src["openpilot/selfdrive/selfdrived/selfdrived.py"])
+    self.assertIn("apex_picked", src["openpilot/selfdrive/modeld/modeld.py"])
+
+
 if __name__ == "__main__":
   unittest.main()

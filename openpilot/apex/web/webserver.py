@@ -645,6 +645,11 @@ async def _handle_client(reader: asyncio.StreamReader, writer: asyncio.StreamWri
         await _send_json(writer, {"ok": True})
       return
 
+    if path == "/api/fallbacks" and method == "GET":  # apex features that turned themselves off in the last 24 h
+      from openpilot.apex.fallback import read_fallbacks
+      await _send_json(writer, {"fallbacks": read_fallbacks()})
+      return
+
     if path == "/api/branches" and method == "GET":
       await _send_json(writer, await loop.run_in_executor(_WORKER, _list_branches))
       return

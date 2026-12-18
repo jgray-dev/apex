@@ -3,6 +3,7 @@ import numpy as np
 
 from openpilot import apex
 from openpilot.apex.brake_light_shm import FollowPublisher
+from openpilot.apex.fallback import Fallback
 from openpilot.apex.sla import SpeedLimitAssist
 import openpilot.cereal.messaging as messaging
 from opendbc.car.interfaces import ACCEL_MIN, ACCEL_MAX
@@ -46,6 +47,10 @@ class LongitudinalPlanner:
     self._apex_sla = SpeedLimitAssist() if apex.SLA_ENABLED else None  # apex: Funnypilot exact SLA
     self._is_metric = False
     self._apex_cluster = apex.ClusterSpeed(dt)  # apex: hold the speed the dash shows
+    # apex: keep the peace, an add-on that fails drops to stock openpilot for the rest of the drive (apex/fallback.py)
+    self._apex_fb_sla = Fallback("speed limit assist")
+    self._apex_fb_dash = Fallback("dash speed match")
+    self._apex_fb_follow = Fallback("follow distance HUD")
 
     self.v_desired_filter = FirstOrderFilter(init_v, 2.0, self.dt)
     self.a_cruise = init_a
@@ -62,22 +67,24 @@ class LongitudinalPlanner:
     v_cruise_kph = min(sm['carState'].vCruise, V_CRUISE_MAX)
     v_cruise = v_cruise_kph * CV.KPH_TO_MS
     if 0.0 < sm['carState'].vCruise < V_CRUISE_UNSET:  # apex: exactly the MAX box's number
-      v_cruise = apex.displayed_set_speed(v_cruise_kph, self._is_metric)
-    cluster_ratio = self._apex_cluster.update(v_ego, sm['carState'].vEgoCluster)
+      v_cruise = self._apex_fb_dash.run(apex.displayed_set_speed, v_cruise_kph, self._is_metric, fallback=v_cruise)
+    cluster_ratio = self._apex_fb_dash.run(self._apex_cluster.update, v_ego, sm['carState'].vEgoCluster, fallback=1.0)
     # apex: Funnypilot exact Speed Limit Assist (predictive ramp + pre-zone coast-only gas gate)
     sla_gas_gate = False
-    if self._apex_sla is not None:
-      sla_target = self._apex_sla.update(
+    if self._apex_sla is not None and not self._apex_fb_sla.tripped:
+      sla_target = self._apex_fb_sla.run(
+        self._apex_sla.update,
         long_enabled=bool(sm['selfdriveState'].enabled and self.CP.openpilotLongitudinalControl),
         v_ego=v_ego,
         a_ego=sm['carState'].aEgo,
         v_cruise_kph=sm['carState'].vCruise,
         is_metric=self._is_metric,
         button_events=sm['carState'].buttonEvents,
+        fallback=V_CRUISE_UNSET,  # SLA stops writing its state, so card's set speed stays where SLA left it
       )
       if sla_target < V_CRUISE_UNSET and sla_target > 0.0:
         v_cruise = min(v_cruise, sla_target)
-      sla_gas_gate = self._apex_sla.gas_gate_active
+      sla_gas_gate = bool(self._apex_sla.gas_gate_active) and not self._apex_fb_sla.tripped
     v_cruise /= cluster_ratio  # apex: dash-speed target -> wheel speed
     a_cruise_min = A_CRUISE_MIN
     if sm['controlsState'].forceDecel:
@@ -150,11 +157,13 @@ class LongitudinalPlanner:
 
     self.v_desired_filter.x = self.v_desired_filter.x + self.dt * (self.output_a_target + a_prev) / 2.0
     # apex: publish held follow distance + lead distance for 3D road-projected follow guide bar
+    self._apex_fb_follow.run(self._apex_publish_follow, sm, personality, v_ego)
+
+  def _apex_publish_follow(self, sm, personality, v_ego):
     lead_one = sm['radarState'].leadOne
-    t_f = apex.follow_time(personality, v_ego)
     self._apex_follow_pub.publish(
       apex.desired_follow_distance(v_ego, personality),
-      t_f,
+      apex.follow_time(personality, v_ego),
       bool(lead_one.present),
       float(lead_one.dRel) if lead_one.present else 0.0,
     )

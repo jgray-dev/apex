@@ -1,3 +1,4 @@
+from openpilot.apex.fallback import Fallback
 from openpilot.apex.lane_change import AutoLaneChange
 from openpilot.cereal import log
 from openpilot.common.constants import CV
@@ -13,6 +14,7 @@ LANE_CHANGE_START_TIME = 0.5
 class DesireHelper:
   def __init__(self, auto_lane_change=False):
     self.auto = AutoLaneChange(auto_lane_change)  # apex: the blinker alone starts a lane change
+    self.auto_fallback = Fallback("automatic lane change")  # apex: broken -> stock, a nudge of the wheel starts it
     self.prev_blinker = False
     self.lane_change_state = LaneChangeState.off
     self.lane_change_direction = LaneChangeDirection.none
@@ -45,7 +47,7 @@ class DesireHelper:
         self.lane_change_timer = 0.0
         # Initialize lane change direction to prevent UI alert flicker
         self.lane_change_direction = self.get_lane_change_direction(carstate)
-        self.auto.start(self.lane_change_direction, not self.prev_blinker)
+        self.auto_fallback.run(self.auto.start, self.lane_change_direction, not self.prev_blinker)
 
       elif self.lane_change_state == LaneChangeState.preLaneChange:
         # Update lane change direction
@@ -58,8 +60,9 @@ class DesireHelper:
         blindspot_detected = ((carstate.leftBlindspot and self.lane_change_direction == LaneChangeDirection.left) or
                               (carstate.rightBlindspot and self.lane_change_direction == LaneChangeDirection.right))
 
-        auto_start = self.auto.update(self.lane_change_direction, blindspot_detected, carstate.brakePressed,
-                                      carstate.steeringPressed and not torque_applied)
+        auto_start = self.auto_fallback.run(self.auto.update, self.lane_change_direction, blindspot_detected,
+                                            carstate.brakePressed, carstate.steeringPressed and not torque_applied,
+                                            fallback=False)
 
         if not one_blinker or below_lane_change_speed:
           self.lane_change_state = LaneChangeState.off
@@ -68,7 +71,7 @@ class DesireHelper:
         elif (torque_applied or auto_start) and not blindspot_detected:
           self.lane_change_state = LaneChangeState.laneChangeStarting
           self.lane_change_timer = 0.0
-          self.auto.stop()
+          self.auto_fallback.run(self.auto.stop)
 
       elif self.lane_change_state == LaneChangeState.laneChangeStarting:
         self.lane_change_timer += DT_MDL

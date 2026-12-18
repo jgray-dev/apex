@@ -3,6 +3,7 @@ import numpy as np
 
 from opendbc.car.structs import car
 from openpilot import apex
+from openpilot.apex.fallback import Fallback
 from openpilot.common.constants import CV
 
 
@@ -42,6 +43,7 @@ class VCruiseHelper:
     self._enable_button_age = 0
     self._sla_pre_active_confirm = None  # apex: optional SLA arrow-confirm hook
     self._sla_update_cruise = None       # apex: optional SLA non-PCM set-speed ramp hook
+    self._sla_fallback = Fallback("speed limit assist (set speed)")  # apex: a broken hook leaves cruise stock
 
   @property
   def v_cruise_initialized(self):
@@ -66,7 +68,8 @@ class VCruiseHelper:
         # if stock cruise is completely disabled, then we can use our own set speed logic
         self._update_v_cruise_non_pcm(CS, enabled, is_metric)
         if self._sla_update_cruise is not None:  # apex: Funnypilot SLA predictive set-speed ramp
-          self.v_cruise_kph = self._sla_update_cruise(CS, enabled, is_metric, self.v_cruise_kph)
+          self.v_cruise_kph = self._sla_fallback.run(self._sla_update_cruise, CS, enabled, is_metric, self.v_cruise_kph,
+                                                     fallback=self.v_cruise_kph)
         self.v_cruise_cluster_kph = self.v_cruise_kph
         self.update_button_timers(CS, enabled)
       else:
@@ -120,7 +123,8 @@ class VCruiseHelper:
 
     # apex: while SLA activation arrow is showing, pressing in arrow's direction confirms SLA
     # and adopts current set speed unchanged without stepping it here.
-    if self._sla_pre_active_confirm is not None and self._sla_pre_active_confirm(button_type, long_press):
+    if self._sla_pre_active_confirm is not None and self._sla_fallback.run(self._sla_pre_active_confirm, button_type, long_press,
+                                                                           fallback=False):
       return
 
     v_cruise_delta = v_cruise_delta * (5 if long_press else 1)
