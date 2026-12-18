@@ -1,7 +1,6 @@
 """Apex onroad HUD overlays: CAN Brake-Lamp Dot, speed limit sign + SLA state, Big-Model Icon, Quiet Alerts."""
 from __future__ import annotations
 
-import math
 import time
 
 import raylib_nb as rl
@@ -169,11 +168,13 @@ class ApexHudOverlays:
           next_disp = 0
 
       pre_active = sla.state == "preActive"
-      alpha = 0.7 + 0.3 * math.cos(now * 2.0 * math.pi * 1.5) if pre_active else 1.0
+      alpha = 1.0
       sign = self._sign_rect(rect, is_metric)
 
       if active:
         self._draw_sla_ring(sign, is_metric, next_disp > 0, now)
+      elif pre_active:
+        self._draw_ring(sign, is_metric, next_disp > 0, [(7.0, 1.0)], SLA_AMBER, 4)
       if is_metric:
         self._draw_vienna(sign, limit_disp, next_disp, sla.next_distance, alpha)
       else:
@@ -181,7 +182,7 @@ class ApexHudOverlays:
 
       side = rl.Rectangle(sign.x + sign.width + 18, sign.y, 112, sign.height)
       if pre_active:
-        self._draw_sla_prompt(side, sla, now)
+        self._draw_sla_prompt(sign, side, sla)
       elif active:
         self._draw_sla_badge(side, sla.ratio)
     except Exception:
@@ -246,15 +247,18 @@ class ApexHudOverlays:
 
   def _draw_sla_ring(self, sign, is_metric: bool, has_next: bool, now: float) -> None:
     """Teal outline around the sign while SLA drives the set speed, with a ripple when it takes over."""
+    self._draw_ring(sign, is_metric, has_next, self._ring_layers(now), SLA_TEAL, 6)
+
+  def _draw_ring(self, sign, is_metric: bool, has_next: bool, layers, color, width: float) -> None:
     h = sign.height + (NEXT_STRIP_H if has_next and not is_metric else 0)
-    for grow, alpha in self._ring_layers(now):
+    for grow, alpha in layers:
       if is_metric:
         center = rl.Vector2(sign.x + sign.width / 2, sign.y + sign.height / 2)
         radius = (sign.width + 18) / 2 + grow
-        rl.draw_ring(center, radius - 6, radius, 0, 360, 48, self._a(SLA_TEAL, alpha))
+        rl.draw_ring(center, radius - width, radius, 0, 360, 48, self._a(color, alpha))
         continue
       ring = rl.Rectangle(sign.x - grow, sign.y - grow, sign.width + 2 * grow, h + 2 * grow)
-      rl.draw_rectangle_rounded_lines_ex(ring, self._roundness(SIGN_RADIUS + grow, ring), 10, 6, self._a(SLA_TEAL, alpha))
+      rl.draw_rectangle_rounded_lines_ex(ring, self._roundness(SIGN_RADIUS + grow, ring), 10, width, self._a(color, alpha))
 
   def _ring_layers(self, now: float) -> list[tuple[float, float]]:
     layers = [(9.0, 1.0)]
@@ -264,25 +268,17 @@ class ApexHudOverlays:
       layers.append((9.0 + 40.0 * f, 1.0 - f))
     return layers
 
-  def _draw_sla_prompt(self, r, sla, now: float) -> None:
-    """Asking: an amber 'SLA?' card with the button to press and the time left to press it."""
-    rl.draw_rectangle_rounded(r, 0.25, 10, rl.Color(0, 0, 0, 170))
+  def _draw_sla_prompt(self, sign, side, sla) -> None:
+    """Asking: the amber outline (drawn with the sign), a small arrow for the button to press, a thin bar for the time left."""
     amber = self._a(SLA_AMBER)
-    rl.draw_rectangle_rounded_lines_ex(r, 0.25, 10, 5, amber)
-    cx = r.x + r.width / 2
-    self._text_centered(self._font_bold, "SLA?", 34, cx, r.y + 38, amber)
-    bounce = 10.0 * math.sin(now * 2.0 * math.pi * 1.2)
-    cy = r.y + r.height / 2 + 6
+    cx = side.x + 22
+    cy = sign.y + sign.height / 2
     if sla.req_plus:
-      cy -= bounce
-      rl.draw_triangle_fan([(cx, cy - 26.0), (cx - 28.0, cy + 18.0), (cx + 28.0, cy + 18.0)], 3, amber)
+      rl.draw_triangle_fan([(cx, cy - 14.0), (cx - 16.0, cy + 10.0), (cx + 16.0, cy + 10.0)], 3, amber)
     elif sla.req_minus:
-      cy += bounce
-      rl.draw_triangle_fan([(cx - 28.0, cy - 18.0), (cx, cy + 26.0), (cx + 28.0, cy - 18.0)], 3, amber)
+      rl.draw_triangle_fan([(cx - 16.0, cy - 10.0), (cx, cy + 14.0), (cx + 16.0, cy - 10.0)], 3, amber)
     frac = max(0.0, min(1.0, sla.pre_active_left / PRE_ACTIVE_WINDOW_S))
-    bar_w = (r.width - 32) * frac
-    rl.draw_rectangle(int(r.x + 16), int(r.y + r.height - 30), int(r.width - 32), 8, rl.Color(255, 255, 255, 40))
-    rl.draw_rectangle(int(r.x + 16), int(r.y + r.height - 30), int(bar_w), 8, amber)
+    rl.draw_rectangle(int(cx - 22), int(cy + 32), int(44 * frac), 4, amber)
 
   def _draw_sla_badge(self, r, ratio: float) -> None:
     """On: a teal 'SLA' tab beside the sign, with the carried offset when there is one."""

@@ -819,6 +819,36 @@ class TestBraking(unittest.TestCase):
     self.assertLessEqual(apex.BRAKE_ASSIST_RELEASE, 1.5)
 
 
+class TestDashSpeed(unittest.TestCase):
+  def test_max_means_the_number_shown(self):
+    self.assertAlmostEqual(apex.displayed_set_speed(96.0, False), 60 * 0.44704)   # 60 mph in 1.6 kph steps
+    self.assertAlmostEqual(apex.displayed_set_speed(100.0, True), 100 / 3.6)
+
+  def test_learns_how_far_the_dash_reads_high(self):
+    cs = apex.ClusterSpeed(0.05)
+    self.assertEqual(cs.ratio, 1.0)
+    true = 26.0
+    for i in range(2400):  # 2 minutes at 20 Hz, dash in whole mph like the K5
+      dash_mph = math.floor(true * 1.015 / 0.44704 + 0.62 * (i % 3) / 2)
+      cs.update(true, dash_mph * 0.44704)
+    self.assertGreater(cs.ratio, 1.005)
+    self.assertLess(cs.ratio, 1.03)
+    self.assertLess(60 * 0.44704 / cs.ratio, 60 * 0.44704)  # holds the true speed a little under MAX
+
+  def test_never_speeds_up_and_ignores_junk(self):
+    cs = apex.ClusterSpeed(0.05)
+    for _ in range(500):
+      cs.update(26.0, 25.0)         # dash under true speed: never go faster than MAX
+    self.assertEqual(cs.ratio, 1.0)
+    cs2 = apex.ClusterSpeed(0.05)
+    for v, c in ((26.0, 40.0), (3.0, 4.0), (float("nan"), 26.0), (26.0, 0.0)):
+      cs2.update(v, c)
+    self.assertEqual(cs2.n, 0)
+    for _ in range(2000):
+      cs2.update(26.0, 26.0 * 1.09)
+    self.assertEqual(cs2.ratio, apex.CLUSTER_RATIO_MAX)
+
+
 class TestDriveUpload(unittest.TestCase):
   def _segment(self, root, name, age=120.0):
     d = Path(root) / name
@@ -955,7 +985,9 @@ class TestHudAndAlerts(unittest.TestCase):
       self.assertIn("30", texts)                              # next limit inside the sign
       self.assertIn("600 ft", texts)
       self.assertNotIn("SLA", texts)
-      self.assertIn("SLA?", draw(SlaSnapshot(valid=True, state="preActive", speed_limit=45 * mph, req_minus=True, pre_active_left=1.0)))
+      asking = draw(SlaSnapshot(valid=True, state="preActive", speed_limit=45 * mph, req_minus=True, pre_active_left=1.0))
+      self.assertEqual(asking, ["SPEED", "LIMIT", "45"])  # no words added while asking: outline, arrow, bar
+      self.assertEqual(sum(1 for n, _ in log if n == "draw_triangle_fan"), 1)
       on = draw(SlaSnapshot(valid=True, state="active", speed_limit=45 * mph, ratio=0.11), now=200.0)
       self.assertIn("SLA", on)
       self.assertIn("+11%", on)

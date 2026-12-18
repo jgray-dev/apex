@@ -11,7 +11,7 @@ import os
 from pathlib import Path
 from typing import Any
 
-APEX_VERSION = "1.1.0"
+APEX_VERSION = "1.1.1"
 
 # Core feature switches
 IGNORE_SEATBELT = True          # seatbelt unlatched never disengages or blocks
@@ -163,6 +163,42 @@ def long_lookahead(CP) -> float:
   if str(getattr(CP, "carFingerprint", "")) in K5_FINGERPRINTS:
     return max(stock, K5_LONG_LOOKAHEAD_S)
   return stock
+
+
+# The dash speedometer reads high (the K5's CLU15 speed is over the wheel speed, and the dash adds ~0.6 mph
+# converting it), while the planner held the true wheel speed at MAX: the dash and the comma both showed ~1 mph over.
+CLUSTER_RATIO_MAX = 1.05       # never slow down more than 5% for it
+CLUSTER_LEARN_MIN_SPEED = 8.0  # m/s (~18 mph): below, one mph of rounding is too large a share
+CLUSTER_LEARN_TAU = 60.0       # s
+
+
+def displayed_set_speed(v_cruise_kph: float, is_metric: bool) -> float:
+  """The set speed as the MAX box shows it (whole mph), in m/s. Steps of 1.6 kph made 60 mph mean 59.65."""
+  if is_metric:
+    return v_cruise_kph / 3.6
+  return round(v_cruise_kph * 0.621371) * 0.44704
+
+
+class ClusterSpeed:
+  """Learns how far the dash speedometer reads over the true speed, so cruise holds what the dash shows."""
+
+  def __init__(self, dt: float, tau: float = CLUSTER_LEARN_TAU):
+    self.dt, self.tau = dt, tau
+    self.raw = 1.0
+    self.n = 0
+
+  @property
+  def ratio(self) -> float:
+    return min(CLUSTER_RATIO_MAX, max(1.0, self.raw))
+
+  def update(self, v_ego: float, v_cluster: float) -> float:
+    if (isinstance(v_ego, (int, float)) and isinstance(v_cluster, (int, float)) and math.isfinite(v_ego) and
+        math.isfinite(v_cluster) and v_ego >= CLUSTER_LEARN_MIN_SPEED and v_cluster > 0.0):
+      r = v_cluster / v_ego
+      if 0.95 <= r <= 1.10:  # anything further out is a bad sample, not the speedometer
+        self.n += 1
+        self.raw += (r - self.raw) * max(1.0 / self.n, self.dt / self.tau)
+    return self.ratio
 
 
 class BrakeRelease:

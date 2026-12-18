@@ -45,6 +45,7 @@ class LongitudinalPlanner:
     self._apex_follow_pub = FollowPublisher()  # apex: publish follow distance for 3D HUD guide bar
     self._apex_sla = SpeedLimitAssist() if apex.SLA_ENABLED else None  # apex: Funnypilot exact SLA
     self._is_metric = False
+    self._apex_cluster = apex.ClusterSpeed(dt)  # apex: hold the speed the dash shows
 
     self.v_desired_filter = FirstOrderFilter(init_v, 2.0, self.dt)
     self.a_cruise = init_a
@@ -60,6 +61,9 @@ class LongitudinalPlanner:
     personality = sm['selfdriveState'].personality
     v_cruise_kph = min(sm['carState'].vCruise, V_CRUISE_MAX)
     v_cruise = v_cruise_kph * CV.KPH_TO_MS
+    if 0.0 < sm['carState'].vCruise < V_CRUISE_UNSET:  # apex: exactly the MAX box's number
+      v_cruise = apex.displayed_set_speed(v_cruise_kph, self._is_metric)
+    cluster_ratio = self._apex_cluster.update(v_ego, sm['carState'].vEgoCluster)
     # apex: Funnypilot exact Speed Limit Assist (predictive ramp + pre-zone coast-only gas gate)
     sla_gas_gate = False
     if self._apex_sla is not None:
@@ -74,6 +78,7 @@ class LongitudinalPlanner:
       if sla_target < V_CRUISE_UNSET and sla_target > 0.0:
         v_cruise = min(v_cruise, sla_target)
       sla_gas_gate = self._apex_sla.gas_gate_active
+    v_cruise /= cluster_ratio  # apex: dash-speed target -> wheel speed
     a_cruise_min = A_CRUISE_MIN
     if sm['controlsState'].forceDecel:
       v_cruise = 0.0
