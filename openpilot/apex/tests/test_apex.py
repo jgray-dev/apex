@@ -1359,12 +1359,17 @@ class TestWebServerAndDrives(unittest.TestCase):
             st, _ = await req("POST", "/api/device/reboot", extra_headers="Origin: http://evil.example\r\n")
             self.assertEqual(st, 403)
 
-            # Onroad (IsOffroad != 1) reboot/flash must be rejected (409)
-            with mock.patch.object(webserver, "_is_offroad", return_value=False):
+            # Onroad and out of Park: reboot/flash must be rejected (409).
+            # Park is faked too, and Popen: on the comma the real car state is read (1.1.7 incident:
+            # apex-verify on the device, parked, really ran `sudo reboot`).
+            with mock.patch.object(webserver, "_is_offroad", return_value=False), \
+                 mock.patch.object(webserver, "_is_parked", return_value=False), \
+                 mock.patch.object(webserver.subprocess, "Popen") as popen:
               st, _ = await req("POST", "/api/device/reboot")
               self.assertEqual(st, 409)
               st, _ = await req("POST", "/api/flash", b'{"branch":"main"}')
               self.assertEqual(st, 409)
+              popen.assert_not_called()
 
             # Invalid download `what` must be rejected (prevents header injection)
             st, _ = await req("GET", "/api/drives/2026-12-16--12-00-00/download?what=x%0d%0aSet-Cookie:a")

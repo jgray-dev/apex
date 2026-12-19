@@ -11,6 +11,7 @@ Read this before modifying code or shipping a release. Every item below comes fr
    - *Incident (`4b49418` → `2434b79`):* Added `apex.QUIET_ALERTS` in `openpilot/selfdrive/selfdrived/events.py` without `import openpilot.apex as apex`. `py_compile` passed (valid syntax), unit tests passed (didn't import `events.py`), and `manager.py` crashed on import at boot (`NameError`), leaving the comma 3X stuck on the boot logo with `:8888` unreachable.
    - *Rule:* Never rely on `py_compile` alone. Before pushing, actually import `openpilot.system.manager.manager`, `openpilot.selfdrive.selfdrived.events`, and every modified Python module (using the repo's `uv`/venv Python), or run a linter (`ruff`/`pyflakes`) that catches undefined names (`F821`).
 3. **Run `./scripts/apex-verify`** and confirm 0 failures and `prebuilt` intact. Run it on the comma too (from a copy outside `/data/openpilot`): only there are the real imports checked.
+   - *Incident (`1.1.7`):* the web test faked "onroad" but not Park, so on the parked comma `/api/device/reboot` really ran `sudo reboot` with the ignition on. A test must fake every input of `_safe_to_stop()` and mock `subprocess.Popen` around anything that reboots, restarts or flashes.
 4. **Never break zero-compile (`prebuilt`).**
    - Do not edit `cereal/*.capnp`, `common/params_keys.h`, or C++ files that require on-device SCons builds.
    - Keep `prebuilt` present in the repo root.
