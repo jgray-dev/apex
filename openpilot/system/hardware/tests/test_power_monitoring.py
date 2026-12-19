@@ -186,6 +186,7 @@ class TestPowerMonitoring(OpenpilotTestCase):
     offroad_timestamp = ssb
     started_seen = True
     pm.calculate(VOLTAGE_BELOW_PAUSE_CHARGING, ignition)
+    pm.car_voltage_mV = VOLTAGE_BELOW_PAUSE_CHARGING  # apex: no battery estimate, the voltage guard powers it down
 
     set_mock_time(offroad_timestamp + DELAY_SHUTDOWN_TIME_S - 1)
     assert not pm.should_shutdown(ignition, in_car, offroad_timestamp, started_seen), \

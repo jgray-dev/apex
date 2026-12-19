@@ -35,6 +35,9 @@ Read this before modifying code or shipping a release. Every item below comes fr
 3. **After any change under `opendbc_repo/opendbc/safety/` (or `panda/board/`), rebuild the firmware with `scripts/apex-build-panda` and commit the result.** The device flashes the prebuilt binary, so a header change alone does nothing. `apex-verify` compares the source hash.
 4. **Never toggle Alpha Longitudinal with the ignition on, and avoid restarting the comma with it on while it's enabled.** The K5 can latch a cruise fault until the car itself is restarted. With it off (stock ACC), restarting in Park with the engine on caused no fault.
 
+5. **With the car off the comma stays up 16 h (`apex.OFFROAD_MAX_S`, `system/hardware/power_monitoring.py`); stock's car-battery charge estimate no longer powers it down, the 11.8 V low-voltage guard does.**
+   - *Finding (12/19 logs):* on the user's K5 the comma's logs stop the instant the ignition goes off, with no `shutting device down` ever logged: the harness power itself drops with the car. Software can't keep it up then; it needs power that stays on with the car off. Check the swaglogs for that line (or `STATUS_PACKET` with `ignitionLine: False`) before blaming software for the device being offline.
+
 ## Deployment & Web UI Rules
 
 1. **Git commands run from the Web UI must never prompt for credentials.**

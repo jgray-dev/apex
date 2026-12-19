@@ -842,6 +842,41 @@ class TestSpeedLimitAssist(unittest.TestCase):
         self.assertEqual(v, 90.0)  # never snapped back during 1.2s hold!
 
 
+class TestOffroadPower(unittest.TestCase):
+  """1.1.7: with the car off the comma stays up 16 h (Wi-Fi, Web UI, uploads), unless the car battery runs low."""
+
+  def _power_monitoring(self):
+    params = types.SimpleNamespace(get=lambda *a, **k: None, get_bool=lambda *a, **k: False, put=lambda *a, **k: None)
+    stubs = {
+      "openpilot.common.params": types.SimpleNamespace(Params=lambda: params),
+      "openpilot.common.hardware": types.SimpleNamespace(HARDWARE=types.SimpleNamespace(get_current_power_draw=lambda: 6.0)),
+      "openpilot.common.swaglog": types.SimpleNamespace(cloudlog=types.SimpleNamespace(exception=print)),
+    }
+    with mock.patch.dict(sys.modules, stubs):
+      sys.modules.pop("openpilot.system.hardware.power_monitoring", None)
+      import openpilot.system.hardware.power_monitoring as pmod
+      sys.modules.pop("openpilot.system.hardware.power_monitoring", None)
+    return pmod
+
+  def test_stays_up_16_hours_with_the_car_off(self):
+    pmod = self._power_monitoring()
+    self.assertEqual(pmod.MAX_TIME_OFFROAD_S, 16 * 3600)
+    pm = pmod.PowerMonitoring()
+    pm.car_battery_capacity_uWh = 0  # stock powered down here: the charge estimate ran out after a short drive
+    with mock.patch.object(pmod.time, "monotonic", return_value=1000.0 + 15.9 * 3600):
+      self.assertFalse(pm.should_shutdown(False, True, 1000.0, True))
+    with mock.patch.object(pmod.time, "monotonic", return_value=1000.0 + 16.1 * 3600):
+      self.assertTrue(pm.should_shutdown(False, True, 1000.0, True))
+
+  def test_low_car_battery_still_powers_down(self):
+    pmod = self._power_monitoring()
+    pm = pmod.PowerMonitoring()
+    pm.car_voltage_mV = 11.5e3
+    with mock.patch.object(pmod.time, "monotonic", return_value=1000.0 + 600):
+      self.assertTrue(pm.should_shutdown(False, True, 1000.0, True))
+      self.assertFalse(pm.should_shutdown(True, True, 1000.0, True))  # never with the ignition on
+
+
 class TestBraking(unittest.TestCase):
   def test_k5_plans_further_ahead(self):
     k5 = types.SimpleNamespace(carFingerprint="KIA_K5_2021", longitudinalActuatorDelay=0.5)

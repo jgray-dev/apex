@@ -11,7 +11,7 @@ import os
 from pathlib import Path
 from typing import Any
 
-APEX_VERSION = "1.1.6"
+APEX_VERSION = "1.1.7"
 
 # Core feature switches
 IGNORE_SEATBELT = True          # seatbelt unlatched never disengages or blocks
@@ -147,6 +147,14 @@ BRAKE_TAU_S = 0.30            # s settling time constant
 BRAKE_BUILD_RATE = 0.8        # m/s^3 K5 hydraulic build rate
 BRAKE_EASE_RATE = 0.25        # m/s^3: a request rising faster than this is easing off, the boost only lets go
 BRAKE_EASE_TAU_S = 0.20       # s filter on the request's rate (the plan only changes at 20 Hz)
+
+
+# With the car off, the comma stays up (Wi-Fi, Web UI, SSH, uploads) for at most this long, then powers
+# itself down; the next ignition boots it again. Stock allows 30 h, but also powers down once its estimate of
+# the car battery's charge (45 W while driving, at most 30 Wh) runs out, which after a short drive was an hour
+# or two. Apex drops that estimate and keeps the real guard: the car battery under 11.8 V still powers it down.
+OFFROAD_MAX_S = 16 * 3600
+OFFROAD_BATTERY_ESTIMATE = False
 
 
 # The planner picks its target this far ahead in the plan to cover the actuator lag. Stock assumes 0.5 s for
