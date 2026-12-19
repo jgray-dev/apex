@@ -11,7 +11,7 @@ import os
 from pathlib import Path
 from typing import Any
 
-APEX_VERSION = "1.1.5"
+APEX_VERSION = "1.1.6"
 
 # Core feature switches
 IGNORE_SEATBELT = True          # seatbelt unlatched never disengages or blocks
@@ -128,10 +128,13 @@ class TorqueRamp:
 # ---------------------------------------------------------------------------
 # Core 5: Closed-loop brake verification / BrakeAssist (Perihelion v3, K5-fitted)
 # ---------------------------------------------------------------------------
-# On the 2021 Kia K5, the ESC accepts SCC braking requests (ACC_REQ=1, brake lights on)
-# but delivers ~50-60% of requested deceleration above ~1 m/s^2. The brakes answer ~0.30 s
-# late, build at ~0.8 m/s^3, and settle over ~0.30 s. Shortfall is judged against what the
-# brakes SHOULD be delivering by now (delayed + rate-limited + filtered reference model).
+# On the 2021 Kia K5 the ESC answers SCC braking requests late and builds slowly. Shortfall is judged
+# against what the brakes SHOULD be delivering by now (delayed + rate-limited + filtered reference model).
+# The 12/19 drive (route 00000023, 1.1.4) fits ~0.4 s / ~0.5 m/s^3 / ~0.5 s and ~80% of a steady request,
+# but a replay of it with that slower reference shed speed later (car up to 2.6 m/s over the plan vs
+# 1.65 m/s): the reference below being a bit early is what makes the boost come in early enough.
+# What felt unsure in that drive (fixed in 1.1.6): the boost grew back while the plan eased and the lead
+# pulled away, and kept pushing once the car already braked harder than asked. Now it only lets go then.
 BRAKE_ASSIST_START = -0.3     # m/s^2: only assist real braking requests
 BRAKE_ASSIST_KI = 3.0         # 1/s: integral make-up rate
 BRAKE_ASSIST_KP = 0.0         # no instant term: only lasting shortfall is made up
@@ -142,6 +145,8 @@ BRAKE_ASSIST_DEADBAND = 0.1   # m/s^2 shortfall deadband
 BRAKE_LAG_S = 0.30            # s hydraulic/ECU dead-time
 BRAKE_TAU_S = 0.30            # s settling time constant
 BRAKE_BUILD_RATE = 0.8        # m/s^3 K5 hydraulic build rate
+BRAKE_EASE_RATE = 0.25        # m/s^3: a request rising faster than this is easing off, the boost only lets go
+BRAKE_EASE_TAU_S = 0.20       # s filter on the request's rate (the plan only changes at 20 Hz)
 
 
 # The planner picks its target this far ahead in the plan to cover the actuator lag. Stock assumes 0.5 s for
@@ -232,6 +237,8 @@ class BrakeAssist:
     self._i = 0
     self.expected = 0.0
     self._ramp = 0.0
+    self._last_target: float | None = None
+    self.target_rate = 0.0  # m/s^3, filtered: > BRAKE_EASE_RATE means the request is easing off
 
   def _reset(self, a_ego: float) -> None:
     self.boost = 0.0
@@ -239,6 +246,12 @@ class BrakeAssist:
     self._delay = [a] * len(self._delay)
     self.expected = a
     self._ramp = a
+    self._last_target = None
+    self.target_rate = 0.0
+
+  def _let_go(self, target: float) -> float:
+    self.boost = min(0.0, self.boost + BRAKE_ASSIST_RELEASE * self.dt)
+    return max(self.accel_min, min(target, target + self.boost))
 
   def update(self, target: float, a_ego: float, v_ego: float, active: bool, pedal: bool, stopping: bool) -> float:
     if not (math.isfinite(target) and math.isfinite(a_ego) and math.isfinite(v_ego)):
@@ -253,16 +266,28 @@ class BrakeAssist:
     du = delayed - self._ramp
     self._ramp += max(-BRAKE_BUILD_RATE * self.dt, du)
     self.expected += (self._ramp - self.expected) * min(1.0, self.dt / BRAKE_TAU_S)
+    if self._last_target is not None:
+      rate = (target - self._last_target) / self.dt
+      self.target_rate += (rate - self.target_rate) * min(1.0, self.dt / BRAKE_EASE_TAU_S)
+    self._last_target = target
     if target > BRAKE_ASSIST_START or stopping:
-      self.boost = min(0.0, self.boost + BRAKE_ASSIST_RELEASE * self.dt)
-      return max(self.accel_min, min(target, target + self.boost))
+      return self._let_go(target)
+    # the request is easing (lead pulling away, gap opening) or the car already brakes harder than asked:
+    # extra braking now only overshoots, so it lets go and never grows back
+    if self.target_rate > BRAKE_EASE_RATE or a_ego < target - BRAKE_ASSIST_DEADBAND:
+      return self._let_go(target)
+    if a_ego <= target:  # braking as hard as asked: hold what it has, add nothing
+      return self._apply(target, v_ego)
     shortfall = self.expected - a_ego if self.expected <= BRAKE_ASSIST_START else 0.0
     if shortfall < -BRAKE_ASSIST_DEADBAND:
       self.boost += max(-BRAKE_ASSIST_RATE * self.dt, BRAKE_ASSIST_KI * shortfall * self.dt)
     elif shortfall > BRAKE_ASSIST_DEADBAND:
       self.boost = min(0.0, self.boost + BRAKE_ASSIST_KI * shortfall * self.dt)
     self.boost = max(-BRAKE_ASSIST_MAX, min(0.0, self.boost))
-    extra = self.boost + BRAKE_ASSIST_KP * min(0.0, shortfall)
+    return self._apply(target, v_ego, BRAKE_ASSIST_KP * min(0.0, shortfall))
+
+  def _apply(self, target: float, v_ego: float, instant: float = 0.0) -> float:
+    extra = self.boost + instant
     extra *= min(1.0, max(0.0, v_ego / 3.0))  # smooth final stop below ~7 mph
     return max(self.accel_min, min(target, target + extra))
 

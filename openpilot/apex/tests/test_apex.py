@@ -871,6 +871,49 @@ class TestBraking(unittest.TestCase):
     self.assertLessEqual(apex.BRAKE_ASSIST_MAX, 0.6)
     self.assertLessEqual(apex.BRAKE_ASSIST_RELEASE, 1.5)
 
+  def _maxed_assist(self):
+    ba = apex.BrakeAssist(0.01)
+    for _ in range(300):
+      ba.update(-2.0, a_ego=-1.0, v_ego=20.0, active=True, pedal=False, stopping=False)
+    self.assertAlmostEqual(ba.boost, -apex.BRAKE_ASSIST_MAX, places=3)
+    return ba
+
+  def test_brake_assist_never_grows_while_the_plan_eases(self):
+    # 12/19 drive, 248-250 s: the lead pulled away and the plan eased, but the car was still slow to let
+    # go, so the boost grew back to the max and held -1.3 against a plan at -0.6
+    ba = self._maxed_assist()
+    target, boosts = -2.0, []
+    for _ in range(120):
+      target += 1.0 * 0.01  # easing at 1 m/s^3
+      out = ba.update(target, a_ego=-1.0, v_ego=20.0, active=True, pedal=False, stopping=False)
+      boosts.append(ba.boost)
+      self.assertLessEqual(out, target)
+    self.assertTrue(all(b >= a for a, b in zip(boosts, boosts[1:], strict=False)))
+    self.assertGreater(boosts[-1], -apex.BRAKE_ASSIST_MAX + 0.5)
+
+  def test_brake_assist_lets_go_once_the_car_brakes_harder_than_asked(self):
+    ba = self._maxed_assist()
+    for _ in range(20):  # same request, the car now at -2.5 against -2.0 asked
+      ba.update(-2.0, a_ego=-2.5, v_ego=20.0, active=True, pedal=False, stopping=False)
+    self.assertAlmostEqual(ba.boost, -apex.BRAKE_ASSIST_MAX + 0.2 * apex.BRAKE_ASSIST_RELEASE, places=3)
+    # braking just as hard as asked: holds what it has, adds nothing
+    ba = self._maxed_assist()
+    for _ in range(50):
+      ba.update(-2.0, a_ego=-2.05, v_ego=20.0, active=True, pedal=False, stopping=False)
+    self.assertAlmostEqual(ba.boost, -apex.BRAKE_ASSIST_MAX, places=3)
+
+  def test_brake_assist_never_brakes_less_than_asked(self):
+    import random
+    rnd = random.Random(7)
+    ba = apex.BrakeAssist(0.01)
+    target, a_ego = 0.0, 0.0
+    for _ in range(5000):
+      target = max(-3.5, min(1.5, target + rnd.uniform(-0.05, 0.05)))
+      a_ego += (target - a_ego) * 0.02 + rnd.uniform(-0.05, 0.05)
+      out = ba.update(target, a_ego, 15.0, True, False, False)
+      self.assertLessEqual(out, target + 1e-9)
+      self.assertGreaterEqual(out, max(-3.5, target - apex.BRAKE_ASSIST_MAX) - 1e-9)
+
 
 class TestDashSpeed(unittest.TestCase):
   def test_max_means_the_number_shown(self):
