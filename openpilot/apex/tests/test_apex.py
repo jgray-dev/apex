@@ -790,6 +790,48 @@ class TestSpeedLimitAssist(unittest.TestCase):
     self.assertLess(sla.v_cruise_target, before - 0.2)
     self.assertGreater(sla.v_cruise_target, before - 0.8 * 1.0 - 0.05)  # at most 0.8 m/s^2
 
+  def test_driver_set_speed_wins_while_sla_walks_it_down(self):
+    """1.1.9, route 0000002b: SLA walked 40 -> 30 at ~39 mph, each + press came back down 0.6 s later."""
+    from opendbc.car.structs import car
+    from openpilot.apex.sla.speed_limit_assist import SpeedLimitAssist
+    Type = car.CarState.ButtonEvent.Type
+    sla = SpeedLimitAssist(is_metric=False)
+    sla.enabled = True
+    self._sla_drive(sla, 40, 40, 15)                      # 40 in a 40: matches, SLA on at 0%
+    self.assertIn(sla.state, ("active", "adapting"))
+    self._sla_drive(sla, 30, 40, 40, v_mph=39)            # the limit drops to 30: SLA walks the set speed down
+    self.assertLess(sla.v_cruise_target, 38 * 0.44704)
+    set_mph = round(sla.v_cruise_target / 0.44704) + 1    # the driver presses + once
+    self._sla_drive(sla, 30, set_mph, 1, v_mph=39, buttons=[types.SimpleNamespace(type=Type.accelCruise, pressed=True),
+                                                            types.SimpleNamespace(type=Type.accelCruise, pressed=False)])
+    self._sla_drive(sla, 30, set_mph, 200, v_mph=39)      # 10 s later
+    self.assertEqual(sla.state, "inactive")               # SLA let go: the set speed is the driver's
+    self.assertGreaterEqual(sla.update(long_enabled=True, v_ego=39 * 0.44704, a_ego=0.0, v_cruise_kph=set_mph * 1.609344,
+                                       is_metric=False, publish=False), 255.0)   # no target: card keeps the driver's speed
+    self._sla_drive(sla, 25, set_mph, 1, v_mph=39)        # the next zone asks again
+    self.assertEqual((sla.state, sla._ask_dir), ("preActive", -1))
+
+  def test_bridge_keeps_the_drivers_speed_once_sla_lets_go(self):
+    from opendbc.car.structs import car
+    from openpilot.apex.sla import shm as sla_shm
+    from openpilot.apex.sla.speed_limit_assist import SlaCruiseBridge
+    Type = car.CarState.ButtonEvent.Type
+    with tempfile.TemporaryDirectory() as td:
+      with mock.patch.object(sla_shm, "SLA_BTN_SHM_PATH", Path(td) / "btn"), mock.patch.object(sla_shm, "SLA_SHM_PATH", Path(td) / "sla"):
+        bridge = SlaCruiseBridge()
+        sla_shm.write_sla_state(state="active", v_cruise_target=14.0, gas_gate=False, speed_limit=13.4, next_limit=0.0,
+                                next_distance=0.0, ratio=0.0, req_plus=False, req_minus=False)
+        bridge._prev_state = "active"
+        cs = types.SimpleNamespace(buttonEvents=[types.SimpleNamespace(type=Type.accelCruise, pressed=False)])
+        bridge.update_v_cruise(cs, True, False, 56.3)
+        sla_shm.write_sla_state(state="inactive", v_cruise_target=0.0, gas_gate=False, speed_limit=13.4, next_limit=0.0,
+                                next_distance=0.0, ratio=0.0, req_plus=False, req_minus=False)
+        empty = types.SimpleNamespace(buttonEvents=[])
+        v = 56.3
+        for _ in range(200):
+          v = bridge.update_v_cruise(empty, True, False, v)
+        self.assertEqual(v, 56.3)
+
   def test_preactive_window_is_two_seconds(self):
     from openpilot.apex.sla.shm import MapSpeedSnapshot
     from openpilot.apex.sla.speed_limit_assist import SpeedLimitAssist

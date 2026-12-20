@@ -17,7 +17,8 @@ Exact behavior preserved:
       a in [0.45, 1.2] m/s^2, max 20 s / 400 m, arriving 3.0 s early, monotone latch.
     * Upward into faster zone: travel-time linear ramp (5..8 s, min 40 m).
     * 3-frame confirmation + 20-frame (1 s) dead-reckoned dropout grace.
-    * Mid-ramp manual driver adjustments apply as a DELTA to ratio without wiping it.
+    * A driver +/- press while SLA sets the speed wins (Apex 1.1.9): SLA lets go until the next limit change
+      asks again. Funnypilot added the press to the target instead, so a walk down kept going from it.
   - Pre-zone gas gate: throttle-only coast clamp while ramp holds set speed down AND
     v_ego > target + 0.5 m/s, with 30 s watchdog.
 """
@@ -66,7 +67,6 @@ CONFIRM_N = 3
 ENGAGE_GRACE_FRAMES = int(1.0 / DT_MDL)  # 20 frames = 1 s
 GATE_V_MARGIN = 0.5
 GATE_MAX_FRAMES = int(30.0 / DT_MDL)
-RAMP_DISPLACED_TH = 0.2
 LATCH_RELEASE_D = 30.0
 
 MIN_SET_SPEED_KPH_METRIC = 30.0
@@ -128,9 +128,6 @@ class SpeedLimitAssist:
     self._prev_limit_final = 0.0  # last frame's limit, m/s
     self._transition_rate = 0.0   # m/s^2 while the set speed walks to a new target
     self._ratio = 0.0
-    self._driver_delta = 0.0
-    self._driver_adjust = False
-    self._driver_displaced = False
     self._hold_deadline = {"plus": 0.0, "minus": 0.0}
     self._held_buttons: dict[int, float] = {}
     self._btn_ring_seq = 0
@@ -167,12 +164,6 @@ class SpeedLimitAssist:
   @property
   def set_speed_matches_limit(self) -> bool:
     return self._base_limit > 0.0 and self.v_cruise_cluster_conv == self.speed_limit_final_last_conv
-
-  @property
-  def _ramp_displaced(self) -> bool:
-    if self.v_cruise_target <= 0.0 or self._base_limit <= 0.0:
-      return False
-    return abs(self.v_cruise_target - self._clamp_set_speed(self.effective_speed_limit_target)) > RAMP_DISPLACED_TH
 
   def _min_set_speed(self) -> float:
     kph = MIN_SET_SPEED_KPH_METRIC if self.is_metric else MIN_SET_SPEED_KPH_IMPERIAL
@@ -230,20 +221,12 @@ class SpeedLimitAssist:
       ratio = (self.v_cruise_cluster - self._base_limit) / self._base_limit
       self._ratio = max(-RATIO_LIMIT, min(RATIO_LIMIT, ratio))
 
-  def _apply_driver_set_speed_change(self) -> None:
-    self._driver_adjust = True
-    self._driver_displaced = False
-    if self._base_limit <= 0.0 or self.v_cruise_cluster <= 0.0:
-      self._driver_delta = 0.0
-      return
-    if self._ramp_displaced:
-      self._driver_displaced = True
-      self._driver_delta = self.v_cruise_cluster - self.v_cruise_target
-      ratio = self._ratio + self._driver_delta / self._base_limit
-      self._ratio = max(-RATIO_LIMIT, min(RATIO_LIMIT, ratio))
-    else:
-      self._driver_delta = 0.0
-      self._set_ratio_from_cluster()
+  def _let_go(self) -> None:
+    """The driver set a speed: it is theirs. Off until the next limit change asks again (stock cruise meanwhile)."""
+    self.state = "inactive"
+    self._ratio = 0.0
+    self._ask_dir = 0
+    self._ask_base = 0.0
 
   def _active_or_adapting(self) -> str:
     self.v_offset = self.effective_speed_limit_target - self.v_ego
@@ -297,8 +280,9 @@ class SpeedLimitAssist:
         self._clear_releases()
       elif self.state in ACTIVE_STATES:
         if self.v_cruise_cluster_changed and self._button_event_recent():
-          self._apply_driver_set_speed_change()
-        self.state = self._active_or_adapting()
+          self._let_go()
+        else:
+          self.state = self._active_or_adapting()
         self._clear_releases()
       elif self.state == "preActive":
         if (self._ask_dir == 0 and self.set_speed_matches_limit) or self._confirm_pressed():
@@ -339,9 +323,6 @@ class SpeedLimitAssist:
       self._d_min = float("inf")
       self._confirm_n = 0
       self._engage_grace = 0
-      self._driver_delta = 0.0
-      self._driver_adjust = False
-      self._driver_displaced = False
       return
 
     current_target = self.effective_speed_limit_target
@@ -358,26 +339,10 @@ class SpeedLimitAssist:
       self._d_min = float("inf")
       self._confirm_n = 0
       self._engage_grace = 0
-      self._driver_delta = 0.0
-      self._driver_adjust = False
-      self._driver_displaced = False
       return
 
     if self._button_event_recent():
-      if self._driver_adjust:
-        if self._driver_displaced:
-          self.v_cruise_target = self._clamp_set_speed(self.v_cruise_target + self._driver_delta)
-          if self._latch > 0.0:
-            self._latch = self._clamp_set_speed(self._latch + self._driver_delta)
-        else:
-          self.v_cruise_target = self._clamp_set_speed(current_target)
-          self._latch = 0.0
-          self._d_min = float("inf")
-        self._driver_adjust = False
-        self._driver_displaced = False
-        self._driver_delta = 0.0
-        self._transition_rate = 0.0  # the driver picked a speed: theirs is used as is
-      return
+      return  # hold while a button is in play: a press that changes the set speed turns SLA off next tick
 
     next_final = self._next_limit_final
     if next_final > 0.0 and abs(next_final - self._confirm_val) < 0.1:
