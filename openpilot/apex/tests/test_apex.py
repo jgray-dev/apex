@@ -992,6 +992,232 @@ class TestBraking(unittest.TestCase):
       self.assertGreaterEqual(out, max(-3.5, target - apex.BRAKE_ASSIST_MAX) - 1e-9)
 
 
+class TestDownhillCoast(unittest.TestCase):
+  """1.1.10: downhill, with no lead to close on, cruise rolls up to 10% over the set speed instead of braking."""
+
+  DT = 0.05
+
+  def setUp(self):
+    from openpilot.apex import downhill_coast as dc
+    self.dc = dc
+    self.tmp = tempfile.TemporaryDirectory()
+    self.addCleanup(self.tmp.cleanup)
+    self.cfg = dict(apex.DEFAULT_CONFIG)
+    p = mock.patch.object(apex, "load_config", side_effect=lambda: dict(self.cfg))
+    p.start()
+    self.addCleanup(p.stop)
+    self.t = 0.0
+
+  def _clock(self):
+    return self.t
+
+  def _bias(self, offset_deg=1.5, learned=True):
+    b = self.dc.PitchBias(path=Path(self.tmp.name) / "bias.json", clock=self._clock)
+    if learned:
+      for i in range(30):
+        g = math.radians(-1.0 if i % 2 else 1.0)
+        b.update(g + math.radians(offset_deg), float(i), [25.0, 0.0, -25.0 * math.tan(g)], True, 0.3, 0.0)
+    return b
+
+  def _coast(self, **kw):
+    return self.dc.DownhillCoast(self.DT, bias=kw.pop("bias", None) or self._bias(), clock=self._clock)
+
+  def _step(self, c, v, grade_deg, v_set=25.0, offset_deg=1.5, **kw):
+    self.t += self.DT
+    args = dict(long_enabled=True, v_ego=v, a_ego=0.0, v_set=v_set, v_plan=v,
+                pitch=math.radians(grade_deg + offset_deg), gps=None)
+    args.update(kw)
+    return c.update(**args)
+
+  def test_k5_rolls_faster_only_on_a_real_hill(self):
+    self.assertLess(self.dc.natural_accel(25.0, 0.0), -0.3)                  # flat: it slows by itself
+    self.assertLess(self.dc.natural_accel(25.0, math.radians(-1.5)), 0.0)    # gentle: still slows, nothing to brake
+    self.assertGreater(self.dc.natural_accel(25.0, math.radians(-4.0)), 0.25)
+
+  def test_learns_the_pitch_offset_from_gps(self):
+    b = self._bias(offset_deg=1.5)
+    self.assertTrue(b.ready)
+    self.assertAlmostEqual(math.degrees(b.bias), 1.5, places=2)
+    b2 = self.dc.PitchBias(path=Path(self.tmp.name) / "none.json", clock=self._clock)
+    self.assertFalse(b2.ready)
+    b2.update(0.03, 1.0, [3.0, 0.0, 0.0], True, 0.3, 0.0)   # too slow for a GPS grade
+    b2.update(0.03, 2.0, [25.0, 0.0, 0.0], False, 0.3, 0.0)  # no fix
+    b2.update(0.03, 3.0, [25.0, 0.0, 0.0], True, 5.0, 0.0)   # bad speed accuracy
+    self.assertEqual(b2.samples, 0)
+
+  def test_offset_kept_for_the_next_drive(self):
+    path = Path(self.tmp.name) / "bias.json"
+    b = self.dc.PitchBias(path=path, clock=self._clock)
+    for i in range(30):
+      b.update(math.radians(1.4), float(i), [25.0, 0.0, 0.0], True, 0.3, 0.0)
+    self.t = self.dc.BIAS_SAVE_S + 1.0
+    b.update(math.radians(1.4), 99.0, [25.0, 0.0, 0.0], True, 0.3, 0.0)
+    b2 = self.dc.PitchBias(path=path, clock=self._clock)
+    self.assertTrue(b2.ready)
+    self.assertAlmostEqual(math.degrees(b2.bias), 1.4, places=2)
+
+  def test_no_grade_means_stock(self):
+    c = self._coast(bias=self._bias(learned=False))
+    for _ in range(40):
+      self.assertIsNone(self._step(c, 25.2, -5.0))
+
+  def test_flat_road_is_stock(self):
+    c = self._coast()
+    for _ in range(40):
+      self.assertIsNone(self._step(c, 25.5, 0.0))
+
+  def test_rolls_down_a_hill_to_the_cap_without_braking(self):
+    c = self._coast()
+    v, cap, outs = 25.0, 25.0 * 1.10, []
+    for _ in range(int(120 / self.DT)):  # 2 min of -5 deg
+      a = self._step(c, v, -5.0)
+      self.assertIsNotNone(a)
+      outs.append((v, a))
+      v += a * self.DT  # the car does what's asked
+    nat = self.dc.natural_accel
+    for vv, a in outs:
+      if vv < cap - 1.0:
+        self.assertAlmostEqual(a, nat(vv, math.radians(-5.0)), places=1)  # neither pedal
+      self.assertGreaterEqual(a, -0.5)
+    self.assertLess(v, cap + 0.05)
+    self.assertGreater(v, cap - 0.3)  # held near the cap, braking only there
+
+  def test_after_the_hill_it_coasts_back_to_the_set_speed(self):
+    c = self._coast()
+    v = 27.0
+    self.assertIsNotNone(self._step(c, v, -5.0))
+    seen = []
+    for _ in range(int(60 / self.DT)):
+      a = self._step(c, v, 0.0)
+      if a is None:
+        break
+      seen.append(a)
+      self.assertGreaterEqual(a, self.dc.natural_accel(v, 0.0) - 1e-6)  # never brakes harder than the road does
+      v += a * self.DT
+    self.assertTrue(seen)
+    self.assertLess(v, 25.0 + self.dc.EXIT_MARGIN + 0.01)  # stock takes the last 0.1 m/s (asks -0.1 there too)
+    self.assertIsNone(self._step(c, v, 0.0))
+
+  def test_a_lead_stops_it(self):
+    c = self._coast()
+    self.assertIsNotNone(self._step(c, 25.5, -5.0))
+    # within 3 s
+    self.assertIsNone(self._step(c, 25.5, -5.0, lead_present=True, lead_d=60.0, lead_v=26.0))
+    # gone: held off another 3 s
+    self.assertIsNone(self._step(c, 25.5, -5.0))
+    self.t += self.dc.LEAD_HOLD_S
+    self.assertIsNotNone(self._step(c, 25.5, -5.0))
+    # far but slower: we'd close on it inside 20 s at the cap
+    self.assertIsNone(self._step(c, 25.5, -5.0, lead_present=True, lead_d=200.0, lead_v=20.0))
+    # far and pulling away: coasting is fine
+    c2 = self._coast()
+    self.assertIsNotNone(self._step(c2, 25.5, -5.0, lead_present=True, lead_d=200.0, lead_v=30.0))
+
+  def test_driver_lowering_the_set_speed_wins(self):
+    c = self._coast()
+    self.assertIsNotNone(self._step(c, 26.0, -5.0, v_set=25.0))
+    self.assertIsNone(self._step(c, 26.0, -5.0, v_set=23.0))
+    self.assertIsNone(self._step(c, 24.0, -5.0, v_set=23.0))   # still above the new set speed: stock brings it down
+    self.assertIsNotNone(self._step(c, 23.2, -5.0, v_set=23.0))
+
+  def test_gas_press_hands_back_to_stock_until_the_set_speed(self):
+    c = self._coast()
+    self.assertIsNotNone(self._step(c, 26.0, -5.0))
+    self.assertIsNone(self._step(c, 27.0, -5.0, gas_pressed=True))
+    self.assertIsNone(self._step(c, 27.0, -5.0))
+    self.assertIsNotNone(self._step(c, 25.1, -5.0))
+
+  def test_off_when_not_engaged_sla_lowering_or_switched_off(self):
+    c = self._coast()
+    self.assertIsNone(self._step(c, 26.0, -5.0, long_enabled=False))
+    self.assertIsNone(self._step(c, 26.0, -5.0, sla_lowering=True))
+    self.assertIsNone(self._step(c, 26.0, -5.0, force_decel=True))
+    self.assertIsNone(self._step(c, 7.0, -5.0, v_set=7.0))  # below 18 mph
+    self.cfg["downhill_coast"] = False
+    c2 = self._coast()
+    self.assertIsNone(self._step(c2, 26.0, -5.0))
+
+  def test_cap_is_the_configured_percent(self):
+    self.cfg["downhill_coast_pct"] = 5.0
+    c = self._coast()
+    v = 25.0
+    for _ in range(int(120 / self.DT)):
+      v += self._step(c, v, -5.0) * self.DT
+    self.assertLess(v, 25.0 * 1.05 + 0.05)
+
+  def test_back_from_a_fallback_waits_for_the_set_speed(self):
+    c = self._coast()
+    c.lock_out()
+    self.assertIsNone(self._step(c, 26.0, -5.0))
+    self.assertIsNotNone(self._step(c, 25.1, -5.0))
+
+  def test_planner_hook(self):
+    src = (REPO / "openpilot/selfdrive/controls/lib/longitudinal_planner.py").read_text()
+    self.assertIn("self._apex_fb_coast.run(", src)
+    self.assertIn("target=coast_target", src)
+    try:
+      from openpilot.selfdrive.controls.lib import longitudinal_planner as lp
+    except ImportError:
+      self.skipTest("needs the built msgq (runs on the comma)")
+    stock = lp.get_cruise_accel(25.0, 26.0, 0.0, 0.0, 0.05)
+    self.assertEqual(stock, lp.get_cruise_accel(25.0, 26.0, 0.0, 0.0, 0.05, target=None))
+    self.assertGreater(lp.get_cruise_accel(25.0, 26.0, 0.0, 0.0, 0.05, target=0.3), stock)
+
+  def _drive_real_planner(self, grade_deg, seconds=60.0, model_accel=0.0, lead=None, offset_deg=1.5):
+    """The real LongitudinalPlanner (MPC and all) on a K5 rolling down a hill; the car does what's asked."""
+    try:
+      from openpilot.selfdrive.controls.lib import longitudinal_planner as lp
+      from openpilot.selfdrive.controls.lib.longcontrol import LongCtrlState
+      from opendbc.car.hyundai.interface import CarInterface
+      from opendbc.car.hyundai.values import CAR
+      from opendbc.car.structs import car
+      from openpilot.cereal import log
+    except ImportError:
+      self.skipTest("needs the built msgq and acados (runs on the comma)")
+    CP = CarInterface.get_non_essential_params(CAR.KIA_K5_2021)
+    CP.openpilotLongitudinalControl = True
+    v_set = 25.0
+    with mock.patch.object(lp, "SpeedLimitAssist", None), mock.patch.object(apex, "SLA_ENABLED", False):
+      pl = lp.LongitudinalPlanner(CP, init_v=v_set)
+    pl._apex_coast.bias = self._bias(offset_deg)
+    pl._apex_coast.clock = self._clock
+    pl._apex_gps = types.SimpleNamespace(read=lambda: None)
+    v, a, vs = v_set, 0.0, []
+    for _ in range(int(seconds / self.DT)):
+      self.t += self.DT
+      radar = log.RadarState()
+      if lead is not None:
+        radar.leadOne = log.RadarState.LeadData(dRel=lead[0], vLead=lead[1], vRel=lead[1] - v, present=True, status=True, modelProb=1.0)
+      model = log.ModelDataV2()
+      model.action.desiredAcceleration = model_accel
+      cc = car.CarControl()
+      cc.orientationNED = [0.0, math.radians(grade_deg + offset_deg), 0.0]
+      sm = {'radarState': radar, 'modelV2': model, 'carControl': cc,
+            'carState': car.CarState(vEgo=v, aEgo=a, vEgoCluster=v, vCruise=float(v_set * 3.6)),
+            'controlsState': log.ControlsState(longControlState=LongCtrlState.pid),
+            'selfdriveState': log.SelfdriveState(enabled=True), 'vehicleParameters': log.VehicleParameters()}
+      pl.update(sm)
+      a = float(pl.output_a_target)
+      v += a * self.DT
+      vs.append(v)
+    return pl, vs
+
+  def test_real_planner_rolls_downhill_and_holds_the_cap(self):
+    pl, vs = self._drive_real_planner(-5.0, model_accel=0.1)
+    self.assertFalse(pl._apex_fb_coast.tripped)
+    self.assertGreater(max(vs), 25.0 * 1.08)
+    self.assertLess(max(vs), 25.0 * 1.10 + 0.3)
+
+  def test_real_planner_stock_on_the_flat_and_behind_a_lead(self):
+    _, vs = self._drive_real_planner(0.0, seconds=20.0, model_accel=0.1)
+    self.assertLess(max(vs), 25.3)
+    _, vs = self._drive_real_planner(-5.0, seconds=30.0, model_accel=0.1, lead=(55.0, 25.0))
+    self.assertLess(max(vs), 25.5)
+
+  def test_real_planner_still_slows_for_the_model(self):
+    _, vs = self._drive_real_planner(-5.0, seconds=20.0, model_accel=-0.8)
+    self.assertLess(vs[-1], 25.0 - 3.0)  # a curve or stop the model brakes for still wins
+
 class TestDashSpeed(unittest.TestCase):
   def test_max_means_the_number_shown(self):
     self.assertAlmostEqual(apex.displayed_set_speed(96.0, False), 60 * 0.44704)   # 60 mph in 1.6 kph steps

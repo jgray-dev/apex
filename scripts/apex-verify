@@ -50,6 +50,7 @@ hooks=(
   "openpilot/selfdrive/controls/lib/latcontrol_torque.py:_eps_governor"
   "openpilot/selfdrive/controls/lib/longitudinal_mpc_lib/long_mpc.py:ENFORCE_FOLLOW"
   "openpilot/selfdrive/controls/lib/longitudinal_planner.py:_apex_sla"
+  "openpilot/selfdrive/controls/lib/longitudinal_planner.py:_apex_fb_coast"
   "openpilot/selfdrive/controls/plannerd.py:observe_button_ring"
   "openpilot/selfdrive/modeld/modeld.py:jetlink_model"
   "openpilot/system/hardware/hardwared.py:shutdown_step"
@@ -127,7 +128,7 @@ for m in ("system.manager.manager", "system.manager.process_config", "selfdrive.
           "selfdrive.controls.controlsd", "selfdrive.controls.plannerd", "selfdrive.car.card", "selfdrive.modeld.modeld",
           "selfdrive.pandad.pandad", "selfdrive.monitoring.dmonitoringd", "selfdrive.ui.ui", "selfdrive.ui.soundd", "system.loggerd.deleter",
           "system.loggerd.uploader", "system.hardware.hardwared", "apex.mads", "apex.lane_change", "apex.dm_stub", "apex.models_ui", "apex.hud",
-          "apex.web.webserver", "apex.drive_upload", "apex.sla.mapd_manager", "apex.sla.auto_updater", "apex.jetlink.adapter", "apex.jetlink.upgrade"):
+          "apex.web.webserver", "apex.drive_upload", "apex.sla.mapd_manager", "apex.sla.auto_updater", "apex.jetlink.adapter", "apex.jetlink.upgrade", "apex.downhill_coast"):
   importlib.import_module("openpilot." + m)
 print("    all imports ok")
 PYIMPORT

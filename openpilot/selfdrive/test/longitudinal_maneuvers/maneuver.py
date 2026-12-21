@@ -101,6 +101,7 @@ class Maneuver:
       'controlsState': log.ControlsState(longControlState=LongCtrlState.pid if self.enabled else LongCtrlState.off, forceDecel=self.force_decel),
       'selfdriveState': log.SelfdriveState(personality=self.personality),
       'vehicleParameters': log.VehicleParameters(),
+      'carControl': car.CarControl(),  # apex: downhill coast reads the pitch here (none: stock cruise)
     }
 
   def _step(self, i):

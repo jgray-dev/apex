@@ -11,7 +11,7 @@ import os
 from pathlib import Path
 from typing import Any
 
-APEX_VERSION = "1.1.9"
+APEX_VERSION = "1.1.10"
 
 # Core feature switches
 IGNORE_SEATBELT = True          # seatbelt unlatched never disengages or blocks
@@ -50,6 +50,8 @@ DEFAULT_CONFIG: dict[str, Any] = {
   "edge_glow": True,
   "follow_bar": True,
   "brake_dot": True,
+  "downhill_coast": True,       # roll up to downhill_coast_pct over the set speed downhill (no lead) instead of braking
+  "downhill_coast_pct": 10.0,
 }
 
 

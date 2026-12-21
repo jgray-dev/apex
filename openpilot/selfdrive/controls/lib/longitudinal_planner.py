@@ -3,6 +3,7 @@ import numpy as np
 
 from openpilot import apex
 from openpilot.apex.brake_light_shm import FollowPublisher
+from openpilot.apex.downhill_coast import DownhillCoast, GpsReader
 from openpilot.apex.fallback import Fallback
 from openpilot.apex.sla import SpeedLimitAssist
 from openpilot.apex.sla.shm import drain_sla_buttons
@@ -28,8 +29,8 @@ A_FORCE_DECEL_MIN = -1.2  # unresponsive driver, soft disable
 CONTROL_N_T_IDX = ModelConstants.T_IDXS[:CONTROL_N]
 
 
-def get_cruise_accel(v_cruise, v_ego, a_cruise_prev, a_target_prev, dt, a_min=A_CRUISE_MIN):
-  target_accel = np.clip(v_cruise - v_ego, a_min, ACCEL_MAX)
+def get_cruise_accel(v_cruise, v_ego, a_cruise_prev, a_target_prev, dt, a_min=A_CRUISE_MIN, target=None):
+  target_accel = np.clip(v_cruise - v_ego, a_min, ACCEL_MAX) if target is None else np.clip(target, ACCEL_MIN, ACCEL_MAX)  # apex: coast
   j_cruise = np.interp(v_ego, J_CRUISE_BP, J_CRUISE_VALS)
   target_accel = float(np.clip(target_accel, min(a_cruise_prev, a_target_prev) - j_cruise * dt, a_cruise_prev + j_cruise * dt))
 
@@ -52,6 +53,9 @@ class LongitudinalPlanner:
     self._apex_fb_sla = Fallback("speed limit assist", on_resume=self._apex_restart_sla)
     self._apex_fb_dash = Fallback("dash speed match")
     self._apex_fb_follow = Fallback("follow distance HUD")
+    self._apex_coast = DownhillCoast(dt)  # apex: downhill coast, up to 10% over the set speed instead of braking
+    self._apex_gps = GpsReader()
+    self._apex_fb_coast = Fallback("downhill coast", on_resume=lambda: self._apex_coast.lock_out())
 
     self.v_desired_filter = FirstOrderFilter(init_v, 2.0, self.dt)
     self.a_cruise = init_a
@@ -72,6 +76,7 @@ class LongitudinalPlanner:
     cluster_ratio = self._apex_fb_dash.run(self._apex_cluster.update, v_ego, sm['carState'].vEgoCluster, fallback=1.0)
     # apex: Funnypilot exact Speed Limit Assist (predictive ramp + pre-zone coast-only gas gate)
     sla_gas_gate = False
+    sla_lowering = False
     if self._apex_sla is not None:
       sla_target = self._apex_fb_sla.run(
         lambda **kw: self._apex_sla.update(**kw),  # looked up per call: a retry may have replaced the SLA
@@ -84,6 +89,7 @@ class LongitudinalPlanner:
         fallback=V_CRUISE_UNSET,  # SLA stops writing its state, so card's set speed stays where SLA left it
       )
       if sla_target < V_CRUISE_UNSET and sla_target > 0.0:
+        sla_lowering = sla_target < v_cruise - 0.1
         v_cruise = min(v_cruise, sla_target)
       sla_gas_gate = bool(self._apex_sla.gas_gate_active) and not self._apex_fb_sla.tripped
     v_cruise /= cluster_ratio  # apex: dash-speed target -> wheel speed
@@ -141,10 +147,15 @@ class LongitudinalPlanner:
     output_a_target_e2e = sm['modelV2'].action.desiredAcceleration + curve_offset
     output_should_stop_e2e = sm['modelV2'].action.shouldStop
 
-    self.a_cruise = get_cruise_accel(v_cruise, self.v_desired_filter.x, self.a_cruise, self.output_a_target, self.dt, a_cruise_min)
+    coast_target = self._apex_fb_coast.run(self._apex_coast_update, sm, v_ego, v_cruise, sla_lowering or sla_gas_gate,
+                                           fallback=None)  # apex: None is stock cruise
+    self.a_cruise = get_cruise_accel(v_cruise, self.v_desired_filter.x, self.a_cruise, self.output_a_target, self.dt, a_cruise_min,
+                                     target=coast_target)
     cruise_should_stop = should_stop(v_ego, self.a_cruise)
 
     output_a_target_e2e = self.accel_boost.update(sm, output_a_target_e2e, curve_offset)
+    if coast_target is not None and output_a_target_e2e >= 0.0:  # apex: coasting, the model isn't asking to slow either
+      output_a_target_e2e = max(output_a_target_e2e, self.a_cruise)
 
     candidates = [(output_a_target_mpc, self.mpc.source, output_should_stop_mpc),
                   (self.a_cruise, LongitudinalPlanSource.cruise, cruise_should_stop),
@@ -159,6 +170,18 @@ class LongitudinalPlanner:
     self.v_desired_filter.x = self.v_desired_filter.x + self.dt * (self.output_a_target + a_prev) / 2.0
     # apex: publish held follow distance + lead distance for 3D road-projected follow guide bar
     self._apex_fb_follow.run(self._apex_publish_follow, sm, personality, v_ego)
+
+  def _apex_coast_update(self, sm, v_ego, v_cruise, sla_lowering):
+    o = sm['carControl'].orientationNED
+    lead = sm['radarState'].leadOne
+    return self._apex_coast.update(
+      long_enabled=bool(sm['selfdriveState'].enabled and self.CP.openpilotLongitudinalControl
+                        and sm['controlsState'].longControlState != LongCtrlState.off),
+      v_ego=v_ego, a_ego=sm['carState'].aEgo, v_set=v_cruise, v_plan=self.v_desired_filter.x,
+      pitch=float(o[1]) if len(o) == 3 else None, gps=self._apex_gps.read(),
+      lead_present=bool(lead.present), lead_d=float(lead.dRel), lead_v=float(lead.vLead),
+      gas_pressed=bool(sm['carState'].gasPressed), sla_lowering=sla_lowering,
+      force_decel=bool(sm['controlsState'].forceDecel))
 
   def _apex_restart_sla(self):
     # back from a fallback: a fresh SLA, which asks again before it takes the set speed (never on its own),
