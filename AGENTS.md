@@ -53,7 +53,9 @@ Read this before modifying code or shipping a release. Every item below comes fr
 ## Lane Change Rules
 
 1. **Automatic lane changes (`openpilot/apex/lane_change.py`) need the car's blind spot sensors and a blinker that came on while steering.** Keep both conditions: without sensors the blind spot always reads clear, and a blinker that was already on is no request.
-2. **`blinker_min_speed_mph` (60) decides what the blinker means:** below it steering pauses for a turn, above it the car changes lanes. Lowering it makes a signal for a turn start a lane change at those speeds.
+2. **`lane_change_min_mph` (45, since `1.1.11`; it replaced `blinker_min_speed_mph`, 60, which a device's config.json may still hold and nothing reads) decides what the blinker means:** below it steering pauses for a turn, above it the car changes lanes. One setting for both, so a lane change never runs into a pause halfway. Lowering it makes a signal for a turn start a lane change at those speeds.
+3. **An automatic lane change also needs a lane there (`lane_there`, 8 of the last 10 model frames); a nudge doesn't.** The model always draws the far lane line about 3 m out, even with no lane (a "lane" left of the left lane on every frame), so never judge by the line's width alone: the road edge past our line (≥4.5 m, a shoulder is ≤3.5 m) or a far line the model is ≥30% sure of with ≥2.7 m of room decides. Replayed over routes 21–2e: 73 of 74 logged lane changes pass. Keep the lane history running every model frame (`AutoLaneChange.observe`), or the check has nothing to go on at the blinker.
+4. **The steering resume meter (`hud/widgets.py`, `lateral/resume_shm.py`) shows only the window between blinker off and steering back.** Its fill is `max(ModelSettle.progress, time / timeout)`, never below how far the wait is, and full means steering is back: it must be computed from the same values `BlinkerPauseLateral.update` releases on, never a separate estimate.
 
 ## Longitudinal Rules
 

@@ -21,6 +21,7 @@ class ModelSettle:
   def reset(self):
     self.samples = deque(maxlen=256)  # bounded even with broken timestamps
     self.last_stamp = None
+    self.progress = 0.0  # 0..1: how much of the agreement it needs it has (1.0 = settled), for the UI meter
 
   @staticmethod
   def prediction(model, *, now, received, stamp, valid, speed, measured_curvature, delay=0.0):
@@ -105,7 +106,9 @@ class ModelSettle:
         self.samples.clear()
       self.samples.append((received, prediction))
       dwell = max(MIN_SETTLE_SECONDS, delay)
-      return len(self.samples) >= 6 and received-self.samples[0][0] >= dwell - 1e-9
+      settled = len(self.samples) >= 6 and received-self.samples[0][0] >= dwell - 1e-9
+      self.progress = 1.0 if settled else min(0.99, max(0.0, (received-self.samples[0][0]) / dwell))
+      return settled
     except (AttributeError, TypeError, ValueError, OverflowError):
       self.reset()
       return False

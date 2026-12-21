@@ -5,6 +5,7 @@ from numbers import Number
 
 from openpilot import apex
 from openpilot.apex.lateral import BlinkerPauseLateral, KnotFilter, LatSmoother
+from openpilot.apex.lateral.resume_shm import ResumePublisher
 from openpilot.apex.fallback import Fallback
 from openpilot.apex.mads import read_mads_state
 from openpilot.cereal import log
@@ -63,6 +64,8 @@ class Controls:
     # apex: keep the peace, an add-on that fails drops to stock openpilot and comes back once it runs again
     # (apex/fallback.py). Each on_resume lines the feature's state up with what stock was doing, so it picks up smoothly
     self.apex_fb_blinker = Fallback("blinker steering pause", on_resume=self.blinker_pause.reset)
+    self.apex_resume_pub = ResumePublisher()  # apex: the ui's steering resume meter after the blinker
+    self.apex_fb_resume_meter = Fallback("steering resume meter")
     self.apex_fb_curvature = Fallback("steering filters (curvature)", on_resume=self._apex_resume_curvature)
     self.apex_fb_brake = Fallback("brake assist", on_resume=lambda: self.apex_brake._reset(self.sm['carState'].aEgo))
     self.apex_fb_brake_release = Fallback("brake release", on_resume=self.apex_brake_release.reset)
@@ -145,6 +148,7 @@ class Controls:
       fallback=False,  # stock openpilot: the blinker never pauses steering (the driver can always override)
     ) if lat_wanted else (self.blinker_pause.reset() or False)
     CC.latActive = bool(lat_wanted and not blinker_paused)
+    self.apex_fb_resume_meter.run(self._apex_publish_resume)
     if blinker_paused:
       self.apex_ramp.after_pause()
     CC.longActive = CC.enabled and not any(e.overrideLongitudinal for e in self.sm['onroadEvents']) and self.CP.openpilotLongitudinalControl
@@ -224,6 +228,11 @@ class Controls:
         setattr(actuators, p, 0.0)
 
     return CC, lac_log
+
+  def _apex_publish_resume(self):
+    bp = self.blinker_pause
+    live = not self.apex_fb_blinker.tripped  # pause broken (stock: no pause): no window, no meter
+    self.apex_resume_pub.publish(bp.resume_active and live, bp.resume_fill, bp.resume_conf, bp.resumed_at if live else None)
 
   def _apex_resume_curvature(self):
     # start the filters from the curvature being commanded right now

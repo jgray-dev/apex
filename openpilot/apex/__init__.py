@@ -11,7 +11,7 @@ import os
 from pathlib import Path
 from typing import Any
 
-APEX_VERSION = "1.1.10"
+APEX_VERSION = "1.1.11"
 
 # Core feature switches
 IGNORE_SEATBELT = True          # seatbelt unlatched never disengages or blocks
@@ -37,7 +37,7 @@ CONFIG_PATH = CONFIG_DIR / "config.json"
 DEFAULT_CONFIG: dict[str, Any] = {
   "mads_enabled": True,
   "blinker_pause_lateral": True,
-  "blinker_min_speed_mph": 60.0,
+  "lane_change_min_mph": 45.0,   # the blinker changes lanes from here up (if there is a lane), below it steering pauses for a turn
   "blinker_reengage_delay_s": 0.0,
   "sla_enabled": True,
   "sla_offset_pct": 0.0,

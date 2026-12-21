@@ -3,7 +3,8 @@
 Pauses lateral when a single blinker turns on below the configured speed threshold and
 keeps steering OFF after the blinker turns off until ModelSettle confirms overlapping model plans
 have agreed with each other and with the wheel for 0.5 s (that can start before the blinker goes off),
-1.5 s after the last flash at most. controlsd then ramps torque back up over 1.5 s.
+1.5 s after the last flash at most. controlsd then ramps torque back up over 1.5 s. The wait is shown on the
+onroad resume meter (resume_* below, apex/lateral/resume_shm.py), from the same values it releases on.
 """
 from __future__ import annotations
 
@@ -24,7 +25,7 @@ class BlinkerPauseLateral:
   def __init__(self) -> None:
     self._last_cfg_t = 0.0
     self.enabled = True
-    self.min_speed_ms = 60.0 * CV.MPH_TO_MS
+    self.min_speed_ms = 45.0 * CV.MPH_TO_MS
     self.reengage_delay = 0.0
     self.refresh_config(force=True)
 
@@ -34,6 +35,15 @@ class BlinkerPauseLateral:
     self._last_time: float | None = None
     self.release_reason = ""
     self.model_settle = ModelSettle()
+    self._clear_resume()
+
+  def _clear_resume(self) -> None:
+    # the "should steering come back yet?" window after the blinker, for the UI meter (apex/lateral/resume_shm.py)
+    self.resume_active = False
+    self.resume_fill = 0.0      # what the meter shows: the larger of the two below, full = steering is back
+    self.resume_conf = 0.0      # how settled the model is (ModelSettle.progress)
+    self.resume_time = 0.0      # how far into the wait it is (full = the timeout)
+    self.resumed_at: float | None = None
 
   def refresh_config(self, force: bool = False) -> None:
     now = time.monotonic()
@@ -42,7 +52,9 @@ class BlinkerPauseLateral:
     self._last_cfg_t = now
     cfg = load_config()
     self.enabled = bool(cfg.get("blinker_pause_lateral", True))
-    self.min_speed_ms = float(cfg.get("blinker_min_speed_mph", 60.0)) * CV.MPH_TO_MS
+    # 1.1.11: one setting with lane changes, so a blinker means one thing at every speed (the old 60 mph
+    # `blinker_min_speed_mph` left in a device's config.json is no longer read)
+    self.min_speed_ms = float(cfg.get("lane_change_min_mph", 45.0)) * CV.MPH_TO_MS
     self.reengage_delay = max(0.0, float(cfg.get("blinker_reengage_delay_s", 0.0)))
 
   def reset(self) -> None:
@@ -52,6 +64,7 @@ class BlinkerPauseLateral:
     self.blinker_off_timer = 0.0
     self.release_reason = ""
     self.model_settle.reset()
+    self._clear_resume()
 
   def _watch_model(self, CS, model_state) -> bool | None:
     """Feeds ModelSettle. True once the model has agreed with itself and the wheel long enough, None if it is unusable."""
@@ -80,6 +93,7 @@ class BlinkerPauseLateral:
       self._last_time = None
       self.blinker_off_timer = 0.0
       self._watch_model(CS, model_state)  # the turn may be over before the blinker is: that agreement counts
+      self.resume_active = False
       return True
 
     now = model_state.get("now")
@@ -98,13 +112,26 @@ class BlinkerPauseLateral:
     self.blinker_off_timer = now - self._off_since
 
     settled = self._watch_model(CS, model_state)
+    wait_s = max(FALLBACK_SECONDS, self.reengage_delay)
+    self.resume_active = True
+    self.resume_time = min(1.0, max(0.0, self.blinker_off_timer / wait_s))
+    self.resume_conf = self.model_settle.progress
+    if self.blinker_off_timer < self.reengage_delay - 1e-9:
+      self.resume_conf = min(self.resume_conf, 0.99)  # settled, but the driver's delay isn't up yet
     if settled is None:  # no usable model: stay off, the timeout does not cover that
+      self.resume_conf = 0.0
+      self.resume_time = min(self.resume_time, 0.99)
+      self.resume_fill = self.resume_time
       return True
 
     early = settled and self.blinker_off_timer >= self.reengage_delay - 1e-9
-    fallback = self.blinker_off_timer >= max(FALLBACK_SECONDS, self.reengage_delay) - 1e-9
+    fallback = self.blinker_off_timer >= wait_s - 1e-9
+    self.resume_fill = max(self.resume_conf, self.resume_time)
     if early or fallback:
       self._blinker_was_on = False
       self.release_reason = "model" if early else "timeout"
       self.model_settle.reset()
+      self.resume_active = False
+      self.resume_fill = 1.0
+      self.resumed_at = now
     return self._blinker_was_on

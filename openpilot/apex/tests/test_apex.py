@@ -270,6 +270,77 @@ class TestModelSettleAndBlinkerPause(unittest.TestCase):
     self.assertTrue(bp.update(cs, now=1.1))
     self.assertTrue(bp.update(cs, now=9.0))
 
+  def test_model_settle_progress_counts_up_to_settled(self):
+    ms, m = ModelSettle(), self._make_model(0.0)
+    prog = []
+    for i in range(14):
+      t = 10.0 + i * 0.05
+      done = ms.update(m, now=t, received=t, stamp=int(t * 1e9), valid=True, speed=15.0, measured_curvature=0.0)
+      prog.append((ms.progress, done))
+    self.assertEqual(prog[0][0], 0.0)
+    self.assertAlmostEqual(prog[5][0], 0.5, places=6)
+    self.assertTrue(all(b >= a for (a, _), (b, _) in zip(prog, prog[1:], strict=False)))
+    self.assertTrue(all((p == 1.0) == d for p, d in prog))
+    ms.update(self._make_model(0.01), now=11.0, received=11.0, stamp=int(11e9), valid=True, speed=15.0, measured_curvature=0.0)
+    self.assertEqual(ms.progress, 0.0)  # a turn: back to nothing
+
+  def _resume_trace(self, model, blinker_until=2.0, t_end=4.0):
+    bp = self._pause()
+    cs = types.SimpleNamespace(leftBlinker=True, rightBlinker=False, vEgo=15.0)
+    out = []
+    for i in range(int(t_end * 100)):
+      t = i * 0.01
+      cs.leftBlinker = t < blinker_until
+      m = model(t) if callable(model) else model
+      received = 10.0 + (i - i % 5) * 0.01
+      paused = bp.update(cs, model=m, now=10.0 + t, received=received, stamp=int(received * 1e9), valid=True, measured_curvature=0.0)
+      out.append((t, paused, bp.resume_active, bp.resume_fill, bp.resume_conf))
+      if not paused:
+        break
+    return bp, out
+
+  def test_resume_meter_never_below_the_time_and_full_on_resume(self):
+    bp, out = self._resume_trace(self._make_model(0.01))  # never settles: the timeout brings it back at 3.0 s
+    self.assertFalse(any(a for t, _, a, _, _ in out if t < 2.0 - 1e-9))  # hidden while the blinker is on
+    half = [f for t, _, a, f, _ in out if a and abs(t - 2.5) < 0.005][0]
+    self.assertAlmostEqual(half, 0.5, delta=0.02)                        # half the wait: half full, model or not
+    self.assertEqual(bp.resume_fill, 1.0)
+    self.assertFalse(bp.resume_active)
+    self.assertIsNotNone(bp.resumed_at)
+    turning, straight = self._make_model(0.01), self._make_model(0.0)
+    bp, out = self._resume_trace(lambda t: turning if t < 2.05 else straight)
+    shown = [(t, f, c) for t, _, a, f, c in out if a]
+    self.assertTrue(shown)
+    self.assertTrue(any(c > (t - 2.0) + 0.05 and f == c for t, f, c in shown))  # the model leads the clock
+    self.assertTrue(all(f >= (t - 2.0) - 0.011 for t, f, _ in shown))          # never below the clock
+    self.assertEqual(bp.release_reason, "model")
+    bp.reset()
+    self.assertFalse(bp.resume_active)
+    self.assertIsNone(bp.resumed_at)
+
+  def test_resume_meter_shm_round_trip(self):
+    from openpilot.apex.lateral import resume_shm as rs
+    with tempfile.TemporaryDirectory() as td:
+      path = Path(td) / "resume"
+      pub = rs.ResumePublisher(path)
+      pub.publish(True, 0.42, 0.3, None)
+      snap = rs.read_resume(path)
+      self.assertTrue(snap.valid and snap.active)
+      self.assertAlmostEqual(snap.fill, 0.42)
+      self.assertFalse(rs.read_resume(path, max_age=-1.0).valid)  # stale: hidden
+      self.assertFalse(rs.read_resume(Path(td) / "missing").valid)
+    src = (REPO / "openpilot/selfdrive/controls/controlsd.py").read_text()
+    self.assertIn("self.apex_fb_resume_meter.run(self._apex_publish_resume)", src)
+
+
+def _lane_model(left_edge=7.0, right_edge=7.0, left_prob=0.9, right_prob=0.9):
+  """Model lane lines 3.6 m apart; road edges this far past our own lane lines."""
+  def line(y):
+    return types.SimpleNamespace(x=[0.0, 10.0, 20.0, 30.0, 40.0, 60.0], y=[y] * 6)
+  return types.SimpleNamespace(laneLines=[line(-5.4), line(-1.8), line(1.8), line(5.4)],
+                               laneLineProbs=[left_prob, 0.99, 0.99, right_prob],
+                               roadEdges=[line(-1.8 - left_edge), line(1.8 + right_edge)])
+
 
 class TestAutoLaneChange(unittest.TestCase):
   FRAMES = 10  # 0.5 s of model frames
@@ -279,16 +350,18 @@ class TestAutoLaneChange(unittest.TestCase):
     from openpilot.selfdrive.controls.lib.desire_helper import DesireHelper
     dh = DesireHelper(auto_lane_change=auto)
     names = {v: k for k, v in log.LaneChangeState.schema.enumerants.items()}
-    st = dict(left=False, right=False, bsl=False, bsr=False, brake=False, pressed=False, torque=0.0, v=30.0, lat=True, prob=1.0)
+    st = dict(left=False, right=False, bsl=False, bsr=False, brake=False, pressed=False, torque=0.0, v=30.0, lat=True, prob=1.0,
+              model=_lane_model())
 
     def step(n=1, **kw):
       st.update(kw)
       for _ in range(n):
         dh.update(types.SimpleNamespace(vEgo=st["v"], leftBlinker=st["left"], rightBlinker=st["right"], leftBlindspot=st["bsl"],
                                         rightBlindspot=st["bsr"], brakePressed=st["brake"], steeringPressed=st["pressed"],
-                                        steeringTorque=st["torque"]), st["lat"], st["prob"])
+                                        steeringTorque=st["torque"]), st["lat"], st["prob"], model=st["model"])
       return {int(log.Desire.none): "", int(log.Desire.laneChangeLeft): "left", int(log.Desire.laneChangeRight): "right"}[int(dh.desire)]
     step.state = lambda: names[int(dh.lane_change_state)]
+    step(n=self.FRAMES)  # driving along first: the lane check has the last 0.5 s of model frames, as on the road
     return step
 
   def test_starts_half_a_second_after_the_blinker(self):
@@ -342,6 +415,36 @@ class TestAutoLaneChange(unittest.TestCase):
     step = self._dh(auto=False)
     self.assertEqual(step(left=True, n=200), "")
     self.assertEqual(step(pressed=True, torque=1.0), "left")
+
+  def test_only_into_a_lane_that_is_there(self):
+    from openpilot.apex import lane_change as lc
+    self.assertTrue(lc.lane_there(_lane_model(), True))
+    self.assertFalse(lc.lane_there(_lane_model(left_edge=1.3, left_prob=0.0), True))    # left lane: edge 1.3 m past our line
+    self.assertFalse(lc.lane_there(_lane_model(right_edge=3.0, right_prob=0.02), False))  # just a shoulder
+    self.assertTrue(lc.lane_there(_lane_model(right_edge=3.6, right_prob=0.8), False))   # far line seen, room for it
+    self.assertTrue(lc.lane_there(_lane_model(left_edge=6.0, left_prob=0.1), True))      # faint line, but a lane's width of road
+    self.assertFalse(lc.lane_there(types.SimpleNamespace(laneLines=[], laneLineProbs=[], roadEdges=[]), True))
+    step = self._dh()
+    self.assertEqual(step(left=True, model=_lane_model(left_edge=1.3, left_prob=0.0), n=200), "")  # no lane: waits
+    self.assertEqual(step.state(), "preLaneChange")
+    self.assertEqual(step(model=_lane_model(), n=lc.LANE_FRAMES_OK - 1), "")  # a lane shows up: seen long enough first ...
+    self.assertEqual(step(n=self.FRAMES - 1), "")                              # ... then the usual 0.5 s
+    self.assertEqual(step(), "left")
+    step = self._dh()
+    self.assertEqual(step(right=True, model=_lane_model(right_edge=2.5, right_prob=0.0), n=200), "")
+    self.assertEqual(step(pressed=True, torque=-1.0), "right")  # a nudge still does it: the driver can see
+    step = self._dh()
+    self.assertEqual(step(left=True, model=None, n=200), "")     # no model, no lanes
+
+  def test_auto_from_45_mph(self):
+    with mock.patch.object(apex, "load_config", lambda: dict(apex.DEFAULT_CONFIG)):
+      step = self._dh()
+      self.assertEqual(step(left=True, v=44.0 * 0.44704, n=200), "")
+      self.assertEqual(step(v=46.0 * 0.44704, n=self.FRAMES - 1), "")
+      self.assertEqual(step(), "left")
+      from openpilot.apex.lateral.blinker_pause import BlinkerPauseLateral
+      bp = BlinkerPauseLateral()
+      self.assertAlmostEqual(bp.min_speed_ms, 45.0 * 0.44704)  # below it the blinker means a turn
 
   def test_slowing_down_does_not_drop_steering_halfway(self):
     from openpilot.apex.lateral.blinker_pause import BlinkerPauseLateral
@@ -1393,6 +1496,38 @@ class TestHudAndAlerts(unittest.TestCase):
       self.assertEqual(draw(SlaSnapshot(valid=False)), [])
       self.assertEqual(widgets.format_distance(1700.0, False), "1.1 mi")
       self.assertEqual(widgets.format_distance(20.0, False), "Near")
+    sys.modules.pop("openpilot.apex.hud.widgets", None)
+
+  def test_resume_meter_only_in_the_window(self):
+    from openpilot.apex.lateral.resume_shm import ResumeSnapshot
+    log = []
+    sys.modules.pop("openpilot.apex.hud.widgets", None)
+    with mock.patch.dict(sys.modules, self._fake_ui(log)):
+      from openpilot.apex.hud import widgets
+      ov = widgets.ApexHudOverlays()
+      rect = types.SimpleNamespace(x=0, y=0, width=2160, height=1080)
+      sm = {"carControl": types.SimpleNamespace(longActive=True)}
+
+      def draw(snap, now):
+        log.clear()
+        with mock.patch.object(widgets, "read_resume", lambda: snap):
+          ov._resume_t = -1.0
+          ov._draw_resume_meter(rect, sm, now)
+        return [a[1] for n, a in log if n == "draw_text_ex"], [a for n, a in log if n == "draw_rectangle_rounded"]
+
+      texts, rects = draw(ResumeSnapshot(valid=True, active=False), 10.0)
+      self.assertEqual((texts, rects), ([], []))                       # hidden outside the window
+      for i in range(10):                                              # opens at 50%, eases to the 90% confidence
+        texts, rects = draw(ResumeSnapshot(valid=True, active=True, fill=0.5 if i == 0 else 0.9, conf=0.9), 20.0 + i * 0.05)
+      self.assertEqual(texts, ["Steering resumes", "90%"])
+      bar_w = rects[1][0].width
+      self.assertAlmostEqual(rects[-1][0].width, bar_w * 0.9, delta=2.0)   # solid: the model's 90%
+      texts, rects = draw(ResumeSnapshot(valid=True, active=True, fill=0.6, conf=0.2), 21.0)
+      self.assertEqual(len(rects), 4)                                  # panel, track, faint clock share, solid model share
+      texts, _ = draw(ResumeSnapshot(valid=True, active=False, resumed_at=30.0), 30.2)
+      self.assertEqual(texts[0], "Steering on")                        # back: full, then fades
+      self.assertEqual(draw(ResumeSnapshot(valid=True, active=False, resumed_at=30.0), 31.0), ([], []))
+      self.assertEqual(draw(ResumeSnapshot(valid=False, active=True, fill=0.5), 40.0), ([], []))  # stale
     sys.modules.pop("openpilot.apex.hud.widgets", None)
 
   def test_follow_line_geometry_and_tint(self):

@@ -29,8 +29,9 @@ class DesireHelper:
   def get_lane_change_direction(CS):
     return LaneChangeDirection.left if CS.leftBlinker else LaneChangeDirection.right
 
-  def update(self, carstate, lateral_active, lane_change_prob):
+  def update(self, carstate, lateral_active, lane_change_prob, model=None):
     v_ego = carstate.vEgo
+    self.auto_fallback.run(self.auto.observe, model)  # apex: is there a lane on each side (model lane lines + road edges)
     one_blinker = carstate.leftBlinker != carstate.rightBlinker
     below_lane_change_speed = v_ego < LANE_CHANGE_SPEED_MIN
 
@@ -63,6 +64,7 @@ class DesireHelper:
 
         auto_start = self.auto_fallback.run(self.auto.update, self.lane_change_direction, blindspot_detected,
                                             carstate.brakePressed, carstate.steeringPressed and not torque_applied,
+                                            v_ego=v_ego, left=self.lane_change_direction == LaneChangeDirection.left,
                                             fallback=False)
 
         if not one_blinker or below_lane_change_speed:
