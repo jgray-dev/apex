@@ -1498,37 +1498,99 @@ class TestHudAndAlerts(unittest.TestCase):
       self.assertEqual(widgets.format_distance(20.0, False), "Near")
     sys.modules.pop("openpilot.apex.hud.widgets", None)
 
-  def test_resume_meter_only_in_the_window(self):
+  def _edge_glow(self, log):
+    fake_rl = types.SimpleNamespace(
+      Color=lambda *a: a,
+      Rectangle=lambda x, y, w, h: types.SimpleNamespace(x=x, y=y, width=w, height=h),
+      draw_rectangle_lines_ex=lambda r, w, col: log.append(col),
+      draw_rectangle_gradient_h=lambda *a: None,
+    )
+    mods = self._fake_ui([])
+    mods["raylib_nb"] = fake_rl
+    names = ("openpilot.apex.hud", "openpilot.apex.hud.edge_glow", "openpilot.apex.hud.widgets")
+    for n in names:
+      sys.modules.pop(n, None)
+    with mock.patch.dict(sys.modules, mods):
+      import importlib
+      edge_glow = importlib.import_module("openpilot.apex.hud.edge_glow")
+    for n in names:
+      sys.modules.pop(n, None)
+    return edge_glow, fake_rl
+
+  def test_resume_glow_fills_toward_steering_and_snaps_on(self):
+    from openpilot.apex.lateral.resume_shm import ResumeSnapshot
+    eg, _ = self._edge_glow([])
+    snap = [ResumeSnapshot(valid=True, active=False)]
+    g = eg.ResumeGlow(reader=lambda: snap[0])
+
+    def step(now, lat=False, long=True, override=False):
+      g._read_t = None
+      return g.update(now, lat_active=lat, long_active=long, override=override)
+
+    self.assertIsNone(step(10.0))                                     # outside the window: the normal glow
+    snap[0] = ResumeSnapshot(valid=True, active=True, fill=0.0)
+    rgb, a = step(20.0)
+    self.assertEqual(rgb, eg.COLOR_OVERRIDE)                          # 0%: gray, as while you steer the turn
+    self.assertEqual(a, eg.GLOW_ALPHA)
+    snap[0] = ResumeSnapshot(valid=True, active=True, fill=0.5)
+    for i in range(10):
+      rgb, _ = step(20.05 + i * 0.05)
+    self.assertEqual(rgb, eg._lerp_rgb(eg.COLOR_OVERRIDE, eg.COLOR_FULL, eg.RESUME_WAIT_MAX * 0.5))
+    snap[0] = ResumeSnapshot(valid=True, active=True, fill=1.0)
+    for i in range(10):
+      rgb, _ = step(21.0 + i * 0.05)
+    self.assertNotEqual(rgb, eg.COLOR_FULL)                           # never the steering color before it steers
+    # released: hold until carControl shows steering, then the snap: brighter, settling into the steering color
+    snap[0] = ResumeSnapshot(valid=True, active=False, fill=1.0, resumed_at=22.0)
+    self.assertEqual(step(22.02)[0], rgb)
+    rgb, a = step(22.05, lat=True)
+    self.assertEqual(rgb, eg.SNAP_FULL)
+    self.assertGreater(a, eg.GLOW_ALPHA)
+    rgb, a = step(22.05 + eg.SNAP_S * 0.5, lat=True)
+    self.assertNotIn(rgb, (eg.SNAP_FULL, eg.COLOR_FULL))
+    self.assertIsNone(step(22.06 + eg.SNAP_S, lat=True))              # back to the normal glow
+    # no ACC: deep blue to the lateral-only cyan
+    snap[0] = ResumeSnapshot(valid=True, active=True, fill=0.0)
+    self.assertEqual(step(30.0, long=False)[0], eg.COLOR_DISENGAGED)
+    snap[0] = ResumeSnapshot(valid=True, active=False, resumed_at=30.5)
+    self.assertEqual(step(30.55, lat=True, long=False)[0], eg.SNAP_LAT)
+    # the blinker came back on (no resume): straight back to the normal glow, no snap
+    snap[0] = ResumeSnapshot(valid=True, active=True, fill=0.4)
+    step(40.0)
+    snap[0] = ResumeSnapshot(valid=True, active=False, resumed_at=30.5)
+    self.assertIsNone(step(40.05))
+    # resumed but carControl never steers: let go after the hold, no snap
+    snap[0] = ResumeSnapshot(valid=True, active=True, fill=0.9)
+    step(50.0)
+    snap[0] = ResumeSnapshot(valid=True, active=False, resumed_at=50.1)
+    self.assertIsNotNone(step(50.1))
+    self.assertIsNone(step(50.1 + eg.RESUME_LAT_WAIT_S + 0.01))
+    self.assertIsNone(step(50.6, lat=True))
+    # stale data: normal glow
+    snap[0] = ResumeSnapshot(valid=False, active=True, fill=0.5)
+    self.assertIsNone(step(60.0))
+
+  def test_edge_glow_draws_the_resume_color_and_survives_a_broken_reader(self):
     from openpilot.apex.lateral.resume_shm import ResumeSnapshot
     log = []
-    sys.modules.pop("openpilot.apex.hud.widgets", None)
-    with mock.patch.dict(sys.modules, self._fake_ui(log)):
-      from openpilot.apex.hud import widgets
-      ov = widgets.ApexHudOverlays()
-      rect = types.SimpleNamespace(x=0, y=0, width=2160, height=1080)
-      sm = {"carControl": types.SimpleNamespace(longActive=True)}
+    eg, fake_rl = self._edge_glow(log)
+    rect = fake_rl.Rectangle(0, 0, 2160, 1080)
+    kw = dict(lat_active=False, long_active=True, override=False, left_blinker=False, right_blinker=False,
+              left_bsd=False, right_bsd=False)
+    glow = eg.EdgeGlow(resume_reader=lambda: ResumeSnapshot(valid=True, active=True, fill=0.0))
+    glow.render(rect, time_s=1.0, **kw)
+    self.assertIn(eg.COLOR_OVERRIDE, {c[:3] for c in log})
+    log.clear()
 
-      def draw(snap, now):
-        log.clear()
-        with mock.patch.object(widgets, "read_resume", lambda: snap):
-          ov._resume_t = -1.0
-          ov._draw_resume_meter(rect, sm, now)
-        return [a[1] for n, a in log if n == "draw_text_ex"], [a for n, a in log if n == "draw_rectangle_rounded"]
+    def broken():
+      raise OSError("no shm")
+    glow = eg.EdgeGlow(resume_reader=broken)
+    glow.render(rect, time_s=1.0, **kw)
+    self.assertIn(eg.COLOR_LONG_ONLY, {c[:3] for c in log})          # the normal status color
 
-      texts, rects = draw(ResumeSnapshot(valid=True, active=False), 10.0)
-      self.assertEqual((texts, rects), ([], []))                       # hidden outside the window
-      for i in range(10):                                              # opens at 50%, eases to the 90% confidence
-        texts, rects = draw(ResumeSnapshot(valid=True, active=True, fill=0.5 if i == 0 else 0.9, conf=0.9), 20.0 + i * 0.05)
-      self.assertEqual(texts, ["Steering resumes", "90%"])
-      bar_w = rects[1][0].width
-      self.assertAlmostEqual(rects[-1][0].width, bar_w * 0.9, delta=2.0)   # solid: the model's 90%
-      texts, rects = draw(ResumeSnapshot(valid=True, active=True, fill=0.6, conf=0.2), 21.0)
-      self.assertEqual(len(rects), 4)                                  # panel, track, faint clock share, solid model share
-      texts, _ = draw(ResumeSnapshot(valid=True, active=False, resumed_at=30.0), 30.2)
-      self.assertEqual(texts[0], "Steering on")                        # back: full, then fades
-      self.assertEqual(draw(ResumeSnapshot(valid=True, active=False, resumed_at=30.0), 31.0), ([], []))
-      self.assertEqual(draw(ResumeSnapshot(valid=False, active=True, fill=0.5), 40.0), ([], []))  # stale
-    sys.modules.pop("openpilot.apex.hud.widgets", None)
+  def test_widgets_have_no_resume_meter(self):
+    src = (Path(__file__).resolve().parents[1] / "hud" / "widgets.py").read_text()
+    self.assertNotIn("resume", src.lower())                           # the glow shows it, no extra element
 
   def test_follow_line_geometry_and_tint(self):
     # Test pure functions without requiring a display context

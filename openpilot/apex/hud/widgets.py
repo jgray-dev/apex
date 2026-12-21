@@ -1,4 +1,4 @@
-"""Apex onroad HUD overlays: CAN Brake-Lamp Dot, speed limit sign + SLA state, steering resume meter, Big-Model Icon, Quiet Alerts."""
+"""Apex onroad HUD overlays: CAN Brake-Lamp Dot, speed limit sign + SLA state, Big-Model Icon, Quiet Alerts."""
 from __future__ import annotations
 
 import time
@@ -9,7 +9,6 @@ from openpilot import apex
 from openpilot.apex.brake_light_shm import read_brake_light
 from openpilot.apex.jetlink.adapter import link_on
 from openpilot.apex.jetlink.status import JetlinkStatusFeed
-from openpilot.apex.lateral.resume_shm import ResumeSnapshot, read_resume
 from openpilot.apex.sla.shm import read_sla_state
 from openpilot.common.constants import CV
 from openpilot.system.ui.lib.application import FontWeight, gui_app
@@ -53,15 +52,6 @@ SLA_TEAL = (0x00, 0xB4, 0xA0, 235)
 SLA_AMBER = (0xFF, 0xB4, 0x54, 245)
 SIGN_RADIUS = 0.35 * 172 / 2  # px corner radius of the US sign
 
-# Steering resume meter (after the blinker): colors from the edge glow, so it reads as the same system
-RESUME_LAT = (0x1D, 0x9B, 0xC6)    # edge_glow.COLOR_MADS_LAT: steering
-RESUME_FULL = (0x16, 0x9F, 0x52)   # edge_glow.COLOR_FULL: steering + ACC
-RESUME_W, RESUME_H = 520, 72
-RESUME_BOTTOM = 44                 # px above the bottom of the camera view
-RESUME_FADE_IN_S = 0.12
-RESUME_DONE_S = 0.6                # full bar fades out this long after steering is back
-RESUME_EASE_S = 0.06
-
 METER_TO_FOOT = 3.28084
 METER_TO_MILE = 0.000621371
 
@@ -100,12 +90,6 @@ class ApexHudOverlays:
     self._sla_was_active = False
     self._sla_active_since = -100.0
     self._is_metric = False
-    self._resume = ResumeSnapshot()
-    self._resume_t = 0.0
-    self._resume_shown = 0.0       # eased fill
-    self._resume_since = -100.0    # when the window opened
-    self._resume_was_active = False
-    self._resume_frame_t = 0.0
 
   def render(self, rect, sm, is_metric: bool) -> None:
     now = time.monotonic()
@@ -118,7 +102,6 @@ class ApexHudOverlays:
     if self._show_brake_dot:
       self._draw_brake_dot(rect, sm, now)
     self._draw_sla_sign(rect, is_metric, now)
-    self._draw_resume_meter(rect, sm, now)
     self._draw_big_model_icon(rect, sm)
 
   def _draw_brake_dot(self, rect, sm, now: float) -> None:
@@ -145,67 +128,6 @@ class ApexHudOverlays:
       center = rl.Vector2(rect.x + 46, rect.y + rect.height - 46)
       rl.draw_circle_v(center, 13.0, rl.Color(0, 0, 0, 120))
       rl.draw_circle_v(center, 10.0, color)
-    except Exception:
-      pass
-
-  def _draw_resume_meter(self, rect, sm, now: float) -> None:
-    """After the blinker, while steering waits to come back: how close it is. Full = steering is back.
-
-    The solid part is the model's confidence (ModelSettle), the faint part past it the timeout that brings steering
-    back anyway, so the bar is never below how far through the wait it is. Hidden at every other time.
-    """
-    try:
-      if now - self._resume_t >= 0.03:
-        self._resume = read_resume()
-        self._resume_t = now
-      snap = self._resume
-      dt = max(0.0, min(0.1, now - self._resume_frame_t))
-      self._resume_frame_t = now
-      done_for = now - snap.resumed_at if snap.resumed_at > 0.0 else 1e9
-      active = snap.valid and snap.active
-      done = snap.valid and not snap.active and 0.0 <= done_for < RESUME_DONE_S
-      if active and not self._resume_was_active:
-        self._resume_since = now
-        self._resume_shown = snap.fill
-      self._resume_was_active = active
-      if not (active or done):
-        self._resume_shown = 0.0
-        return
-
-      target = 1.0 if done else snap.fill
-      self._resume_shown += (target - self._resume_shown) * min(1.0, dt / RESUME_EASE_S)
-      fill = max(0.0, min(1.0, self._resume_shown))
-      conf = 1.0 if done else min(fill, snap.conf)
-      alpha = min(1.0, (now - self._resume_since) / RESUME_FADE_IN_S) if active else max(0.0, 1.0 - done_for / RESUME_DONE_S)
-      if alpha <= 0.0:
-        return
-
-      long_active = False
-      try:
-        long_active = bool(sm["carControl"].longActive)
-      except Exception:
-        pass
-      color = RESUME_FULL if done and long_active else RESUME_LAT
-      panel = rl.Rectangle(rect.x + (rect.width - RESUME_W) / 2, rect.y + rect.height - RESUME_BOTTOM - RESUME_H, RESUME_W, RESUME_H)
-      rl.draw_rectangle_rounded(panel, 0.5, 12, rl.Color(12, 14, 18, int(150 * alpha)))
-
-      label = "Steering on" if done else "Steering resumes"
-      pct = f"{int(round(fill * 100))}%"
-      white = rl.Color(255, 255, 255, int(215 * alpha))
-      size = 28
-      ly = panel.y + 12
-      rl.draw_text_ex(self._font_semi, label, rl.Vector2(panel.x + 26, ly), size, 0, white)
-      pw = measure_text_cached(self._font_bold, pct, size).x
-      rl.draw_text_ex(self._font_bold, pct, rl.Vector2(panel.x + panel.width - 26 - pw, ly), size, 0, white)
-
-      bar = rl.Rectangle(panel.x + 26, panel.y + panel.height - 22, panel.width - 52, 9)
-      rl.draw_rectangle_rounded(bar, 1.0, 8, rl.Color(255, 255, 255, int(40 * alpha)))
-      if fill > conf + 0.005:  # the timeout's share: same color, faint
-        rl.draw_rectangle_rounded(rl.Rectangle(bar.x, bar.y, max(bar.height, bar.width * fill), bar.height), 1.0, 8,
-                                  rl.Color(color[0], color[1], color[2], int(110 * alpha)))
-      if conf > 0.0:
-        rl.draw_rectangle_rounded(rl.Rectangle(bar.x, bar.y, max(bar.height, bar.width * conf), bar.height), 1.0, 8,
-                                  rl.Color(color[0], color[1], color[2], int(240 * alpha)))
     except Exception:
       pass
 
