@@ -1923,6 +1923,16 @@ class TestK5RadarQuiet(unittest.TestCase):
     self.assertEqual(len(out.points), 1)
     self.assertFalse(RI.quiet)
 
+  def test_radar_summary_is_logged(self):
+    ri, RI, radar_frame, step = self._setup()
+    with mock.patch.object(ri.carlog, "warning") as warn:
+      for i in range(ri.RADAR_LOG_FIRST + ri.RADAR_LOG_EVERY):
+        step(radar_frame() if i % 5 == 0 else [])
+    lines = [c.args[0] for c in warn.call_args_list if "track states" in c.args[0]]
+    self.assertEqual(len(lines), 2)
+    self.assertIn("1200 frames", lines[1])  # 60 s at 20 Hz
+    self.assertIn("track states {", lines[1])
+
   def test_normal_radar_gaps_do_not_fall_back(self):
     _, RI, radar_frame, step = self._setup()
     for i in range(300):  # radar at 10 Hz, slower than it ever runs

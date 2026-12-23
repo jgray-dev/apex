@@ -15,6 +15,10 @@ RADAR_MSG_COUNT = 32
 # outputs followed ("Communication Issue Between Processes: longitudinalPlan, radarState, driverAssistance").
 # While quiet, publish empty radar data at 20 Hz: exactly what a K5 without radar points always does.
 RADAR_QUIET_FRAMES = 20
+# apex: a summary of what the radar sent, in the swaglog, so a drive can be checked without reading the rlog.
+# The first after 5 s, then every 60 s (card calls update at 100 Hz).
+RADAR_LOG_FIRST = 500
+RADAR_LOG_EVERY = 6000
 # apex: a radar frame with bus errors (late or missing track messages) used to raise canError, and with openpilot
 # longitudinal selfdrived turns that into "CAN Error" and disengages. Stock never reads this bus on the K5, so
 # such a frame is camera-only instead: no points, no error. The car's own CAN (carState.canValid) is untouched.
@@ -38,16 +42,41 @@ class RadarInterface(RadarInterfaceBase):
     self.quiet_frames = 0
     self.quiet = False
     self.bad_frames = 0
+    self.calls = 0
+    self.next_log = RADAR_LOG_FIRST
+    self._reset_stats()
+
+  def _reset_stats(self):
+    self.stat_frames = 0       # complete radar frames
+    self.stat_with_points = 0  # ... of which had at least one tracked point
+    self.stat_max_points = 0
+    self.stat_bad = 0          # ... of which had bus errors
+    self.stat_states = [0] * 8  # track STATE values seen (3 and 4 are points)
+
+  def _log_stats(self):
+    self.calls += 1
+    if self.calls < self.next_log:
+      return
+    self.next_log += RADAR_LOG_EVERY
+    states = {i: n for i, n in enumerate(self.stat_states) if n}
+    carlog.warning(f"apex radar: {self.stat_frames} frames, {self.stat_with_points} with points, max {self.stat_max_points}, "
+                   f"bad {self.stat_bad}, quiet {self.quiet}, track states {states}")
+    self._reset_stats()
 
   def update(self, can_strings):
     ret = super().update(can_strings)
     if self.rcp is None:
       return ret
+    self._log_stats()
     if ret is not None:
       if self.quiet:
         carlog.warning(f"apex radar: points back after {self.quiet_frames} frames")
       self.quiet = False
       self.quiet_frames = 0
+      self.stat_frames += 1
+      self.stat_with_points += len(ret.points) > 0
+      self.stat_max_points = max(self.stat_max_points, len(ret.points))
+      self.stat_bad += bool(ret.errors.canError)
       if ret.errors.canError:
         if self.bad_frames == 0:
           carlog.error("apex radar: radar bus errors, using camera-only leads")
@@ -83,6 +112,7 @@ class RadarInterface(RadarInterfaceBase):
         self.pts[addr].trackId = self.track_id
         self.track_id += 1
 
+      self.stat_states[int(msg['STATE']) & 7] += 1
       valid = msg['STATE'] in (3, 4)
       if valid:
         azimuth = math.radians(msg['AZIMUTH'])
